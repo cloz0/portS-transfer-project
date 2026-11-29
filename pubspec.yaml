@@ -37,6 +37,9 @@ dependencies:
   # The following adds the Cupertino Icons font to your application.
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
+  file_picker: ^8.1.7
+  path: ^1.9.0
+  path_provider: ^2.1.6
 
 dev_dependencies:
   flutter_test:
@@ -48,6 +51,11 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
+
+dependency_overrides:
+  # file_picker 8.x uses the path-based picker API; keep its Android
+  # lifecycle dependency compatible with its compileSdk 34 plugin.
+  flutter_plugin_android_lifecycle: 2.0.22
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec

@@ -1,8 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:path/path.dart' as path_util;
+import 'package:path_provider/path_provider.dart';
+import 'package:flutter/services.dart';
 
 import 'bridge/api.dart';
 import 'bridge/frb_generated.dart';
@@ -154,6 +159,17 @@ class Device {
       isPaired: false,
     );
   }
+
+  Device copyWith({bool? isPaired}) {
+    return Device(
+      name: name,
+      platform: platform,
+      address: address,
+      port: port,
+      deviceId: deviceId,
+      isPaired: isPaired ?? this.isPaired,
+    );
+  }
 }
 
 enum ConnectionVisualState { idle, scanning, connecting, connected, rejected }
@@ -177,15 +193,26 @@ class DeviceDiscoveryPage extends StatefulWidget {
 }
 
 class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   List<Device> devices = const [];
+  final Map<String, Device> knownDevices = {};
   bool isScanning = false;
   String? discoveryError;
   Timer? pairingPollTimer;
+  Timer? filePollTimer;
+  Timer? transferProgressTimer;
   final Set<String> seenPairingRequests = {};
   bool showingPairingDialog = false;
   bool isPairing = false;
+  bool isSending = false;
   ConnectionVisualState visualState = ConnectionVisualState.idle;
+  final Set<String> pairedDeviceIds = {};
+  final Set<String> seenFileOffers = {};
+  bool showingFileDialog = false;
+  bool pollingFileOffers = false;
+  bool pollingTransferProgress = false;
+  bool appInBackground = false;
+  final Map<String, TransferProgress> transferProgressById = {};
   late final AnimationController connectionAnimationController;
 
   Device? selectedDevice;
@@ -193,6 +220,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     connectionAnimationController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1800),
@@ -203,14 +231,35 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         const Duration(milliseconds: 500),
         (_) => _pollPairingRequests(),
       );
+      filePollTimer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => _pollFileOffers(),
+      );
+      transferProgressTimer = Timer.periodic(
+        const Duration(milliseconds: 300),
+        (_) => _pollTransferProgress(),
+      );
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     pairingPollTimer?.cancel();
+    filePollTimer?.cancel();
+    transferProgressTimer?.cancel();
     connectionAnimationController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    appInBackground = state != AppLifecycleState.resumed;
+    if (!appInBackground && widget.rustProtocolVersion != null) {
+      unawaited(_pollPairingRequests());
+      unawaited(_pollFileOffers());
+      unawaited(_pollTransferProgress());
+    }
   }
 
   Future<void> _scan() async {
@@ -219,7 +268,6 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     setState(() {
       isScanning = true;
       discoveryError = null;
-      selectedDevice = null;
       visualState = ConnectionVisualState.scanning;
     });
 
@@ -227,10 +275,31 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       final discovered = await discoverDevices(timeoutMs: 4000);
       if (!mounted) return;
       setState(() {
-        devices = discovered
+        final discoveredDevices = discovered
             .where((device) => device.deviceId != widget.localDeviceId)
             .map(Device.fromDiscovery)
+            .map(
+              (device) => device.copyWith(
+                isPaired: pairedDeviceIds.contains(device.deviceId),
+              ),
+            )
             .toList();
+        final mergedDevices = <String, Device>{
+          for (final device in discoveredDevices) device.deviceId: device,
+        };
+        for (final device in discoveredDevices) {
+          knownDevices[device.deviceId] = device;
+        }
+        for (final deviceId in pairedDeviceIds) {
+          final known = knownDevices[deviceId];
+          if (known != null && !mergedDevices.containsKey(deviceId)) {
+            mergedDevices[deviceId] = known.copyWith(isPaired: true);
+          }
+        }
+        devices = mergedDevices.values.toList();
+        if (selectedDevice != null) {
+          selectedDevice = mergedDevices[selectedDevice!.deviceId];
+        }
         isScanning = false;
         visualState = ConnectionVisualState.idle;
       });
@@ -285,6 +354,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         deviceName: widget.localDeviceName,
       );
       if (mounted) {
+        _markDevicePaired(device.deviceId);
         setState(() => visualState = ConnectionVisualState.connected);
       }
       if (!mounted) return;
@@ -308,7 +378,9 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   }
 
   Future<void> _pollPairingRequests() async {
-    if (!mounted || widget.rustProtocolVersion == null) return;
+    if (!mounted || appInBackground || widget.rustProtocolVersion == null) {
+      return;
+    }
     try {
       final requests = await pollPairingRequests();
       for (final request in requests) {
@@ -328,7 +400,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     IncomingPairingRequest request,
   ) async {
     if (!mounted) return;
-    final accepted = await showDialog<bool>(
+    var accepted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('Gelen eşleştirme isteği'),
@@ -357,6 +429,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         accepted: accepted,
       );
       if (mounted) {
+        _markDevicePaired(request.deviceId);
         setState(() {
           visualState = accepted
               ? ConnectionVisualState.connected
@@ -381,8 +454,283 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     }
   }
 
+  void _markDevicePaired(String deviceId) {
+    pairedDeviceIds.add(deviceId);
+    devices = devices
+        .map(
+          (device) => device.deviceId == deviceId
+              ? device.copyWith(isPaired: true)
+              : device,
+        )
+        .toList();
+    final known = knownDevices[deviceId];
+    if (known != null) knownDevices[deviceId] = known.copyWith(isPaired: true);
+  }
+
+  void _markDeviceUnpaired(String deviceId) {
+    pairedDeviceIds.remove(deviceId);
+    final known = knownDevices[deviceId];
+    if (known != null) knownDevices[deviceId] = known.copyWith(isPaired: false);
+    devices = devices
+        .map(
+          (device) => device.deviceId == deviceId
+              ? device.copyWith(isPaired: false)
+              : device,
+        )
+        .toList();
+    if (selectedDevice?.deviceId == deviceId) {
+      selectedDevice = selectedDevice?.copyWith(isPaired: false);
+    }
+  }
+
+  Future<void> _pollFileOffers() async {
+    if (!mounted ||
+        appInBackground ||
+        widget.rustProtocolVersion == null ||
+        pollingFileOffers) {
+      return;
+    }
+    pollingFileOffers = true;
+    try {
+      final offers = await pollFileOffers();
+      for (final offer in offers) {
+        if (seenFileOffers.contains(offer.requestId)) continue;
+        seenFileOffers.add(offer.requestId);
+        if (showingFileDialog) continue;
+        showingFileDialog = true;
+        await _showIncomingFileOffer(offer);
+        showingFileDialog = false;
+      }
+      final events = await pollSessionEvents();
+      for (final event in events) {
+        if ((event.kind != 'forgotten' && event.kind != 'disconnected') ||
+            !mounted) {
+          continue;
+        }
+        setState(() => _markDeviceUnpaired(event.deviceId));
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              event.kind == 'forgotten'
+                  ? 'Karşı cihaz eşleşmeyi kaldırdı.'
+                  : 'Cihaz bağlantısı kapandı.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      debugPrint('Dosya teklifi okunamadı: $error');
+    } finally {
+      pollingFileOffers = false;
+    }
+  }
+
+  Future<void> _pollTransferProgress() async {
+    if (!mounted ||
+        appInBackground ||
+        widget.rustProtocolVersion == null ||
+        pollingTransferProgress) {
+      return;
+    }
+    pollingTransferProgress = true;
+    try {
+      final progress = await pollTransferProgress();
+      if (!mounted) return;
+      setState(() {
+        transferProgressById
+          ..clear()
+          ..addEntries(progress.map((item) => MapEntry(item.transferId, item)));
+      });
+    } catch (error) {
+      debugPrint('Aktarım ilerlemesi okunamadı: $error');
+    } finally {
+      pollingTransferProgress = false;
+    }
+  }
+
+  Future<void> _showIncomingFileOffer(IncomingFileOffer offer) async {
+    if (!mounted) return;
+    await _startAndroidKeepAlive();
+    if (!mounted) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Gelen dosya'),
+        content: Text(
+          '${offer.fileName}\n\n'
+          '${_formatFileSize(offer.fileSize)} boyutunda dosya alınmak isteniyor.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Reddet'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Kaydet'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    var shouldAccept = accepted ?? false;
+
+    var destinationPath = '';
+    var temporaryAndroidPath = '';
+    if (shouldAccept) {
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        final root =
+            await getExternalStorageDirectory() ??
+            await getApplicationDocumentsDirectory();
+        final directory = Directory(path_util.join(root.path, 'Uqzela'));
+        await directory.create(recursive: true);
+        destinationPath = path_util.join(directory.path, offer.fileName);
+        temporaryAndroidPath = destinationPath;
+      } else {
+        final directory = await FilePicker.platform.getDirectoryPath(
+          dialogTitle: 'Dosyanın kaydedileceği klasörü seç',
+        );
+        destinationPath = directory == null
+            ? ''
+            : path_util.join(directory, offer.fileName);
+      }
+      if (destinationPath.isEmpty) shouldAccept = false;
+    }
+    try {
+      await respondToFileOffer(
+        requestId: offer.requestId,
+        destinationPath: destinationPath,
+        accepted: shouldAccept,
+      );
+      if (!mounted) return;
+      if (shouldAccept && temporaryAndroidPath.isNotEmpty) {
+        final temporaryFile = File(temporaryAndroidPath);
+        final fileSize = await temporaryFile.length();
+        if (fileSize <= 64 * 1024 * 1024) {
+          final bytes = await temporaryFile.readAsBytes();
+          final exportedPath = await FilePicker.platform.saveFile(
+            fileName: offer.fileName,
+            bytes: bytes,
+          );
+          if (exportedPath != null && exportedPath.isNotEmpty) {
+            await temporaryFile.delete();
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Dosya kaydedildi: $exportedPath')),
+            );
+            return;
+          }
+        }
+      }
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            shouldAccept
+                ? 'Dosya alındı: $destinationPath'
+                : 'Dosya teklifi reddedildi.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Dosya alınamadı: $error')));
+    }
+  }
+
+  Future<void> _sendFile() async {
+    final device = selectedDevice;
+    if (device == null || !pairedDeviceIds.contains(device.deviceId)) return;
+    await _startAndroidKeepAlive();
+    final result = await FilePicker.platform.pickFiles(
+      allowMultiple: false,
+      withData: false,
+    );
+    final path = result?.files.single.path;
+    if (path == null || !mounted) return;
+
+    setState(() => isSending = true);
+    try {
+      await sendFile(deviceId: device.deviceId, path: path);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Dosya güvenli şekilde gönderildi.')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Dosya gönderilemedi: $error')));
+    } finally {
+      if (mounted) setState(() => isSending = false);
+    }
+  }
+
+  Future<void> _startAndroidKeepAlive() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await const MethodChannel('uqzela/keepalive').invokeMethod<void>('start');
+    } catch (error) {
+      debugPrint('Android bağlantı koruması başlatılamadı: $error');
+    }
+  }
+
+  Future<void> _forgetSelectedDevice() async {
+    final device = selectedDevice;
+    if (device == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Eşleşmeyi kaldır'),
+        content: Text('${device.name} cihazıyla eşleşme kaldırılacak.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Vazgeç'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Kaldır'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await forgetDevice(deviceId: device.deviceId);
+      if (!mounted) return;
+      setState(() {
+        pairedDeviceIds.remove(device.deviceId);
+        knownDevices[device.deviceId] = device.copyWith(isPaired: false);
+        devices = devices
+            .map(
+              (item) => item.deviceId == device.deviceId
+                  ? item.copyWith(isPaired: false)
+                  : item,
+            )
+            .toList();
+        visualState = ConnectionVisualState.idle;
+      });
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('Eşleşme kaldırıldı.')));
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Eşleşme kaldırılamadı: $error')));
+    }
+  }
+
+  String _formatFileSize(BigInt bytes) {
+    return _formatReadableBytes(bytes);
+  }
+
   @override
   Widget build(BuildContext context) {
+    final selectedIsPaired =
+        selectedDevice != null &&
+        (pairedDeviceIds.contains(selectedDevice!.deviceId) ||
+            selectedDevice!.isPaired);
     return Scaffold(
       appBar: AppBar(titleSpacing: 20, title: const _Wordmark()),
       body: RefreshIndicator(
@@ -558,7 +906,11 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                   width: double.infinity,
                   height: 54,
                   child: FilledButton.icon(
-                    onPressed: selectedDevice == null || isScanning || isPairing
+                    onPressed:
+                        selectedDevice == null ||
+                            selectedIsPaired ||
+                            isScanning ||
+                            isPairing
                         ? null
                         : _requestPairing,
                     style: FilledButton.styleFrom(
@@ -580,6 +932,8 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                     label: Text(
                       isPairing
                           ? 'Güvenli bağlantı kuruluyor...'
+                          : selectedIsPaired
+                          ? 'Cihaz eşleştirildi'
                           : 'Güvenli bağlantı başlat',
                     ),
                   ),
@@ -609,6 +963,238 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                       isScanning ? 'Cihazlar aranıyor...' : 'Cihazları yenile',
                     ),
                   ),
+                ),
+                if (selectedIsPaired) ...[
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 54,
+                    child: FilledButton.icon(
+                      onPressed: isSending ? null : _sendFile,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF45D6A0),
+                        foregroundColor: const Color(0xFF071014),
+                        disabledBackgroundColor: const Color(0xFF1B2330),
+                        disabledForegroundColor: const Color(0xFF778397),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      icon: isSending
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.upload_file_rounded),
+                      label: Text(
+                        isSending ? 'Dosya gönderiliyor...' : 'Dosya gönder',
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    height: 54,
+                    child: OutlinedButton.icon(
+                      onPressed: isSending ? null : _forgetSelectedDevice,
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFFF647C),
+                        disabledForegroundColor: const Color(0xFF778397),
+                        side: const BorderSide(color: Color(0x66FF647C)),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(16),
+                        ),
+                      ),
+                      icon: const Icon(Icons.link_off_rounded),
+                      label: const Text('Eşleşmeyi kaldır'),
+                    ),
+                  ),
+                ],
+                if (transferProgressById.isNotEmpty) ...[
+                  const SizedBox(height: 26),
+                  _TransferProgressSection(
+                    transfers: transferProgressById.values.toList(),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+String _formatReadableBytes(BigInt bytes) {
+  final value = bytes.toDouble();
+  if (value < 1024) return '${bytes.toInt()} B';
+  if (value < 1024 * 1024) return '${(value / 1024).toStringAsFixed(1)} KB';
+  if (value < 1024 * 1024 * 1024) {
+    return '${(value / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+  return '${(value / (1024 * 1024 * 1024)).toStringAsFixed(1)} GB';
+}
+
+class _TransferProgressSection extends StatelessWidget {
+  const _TransferProgressSection({required this.transfers});
+
+  final List<TransferProgress> transfers;
+
+  @override
+  Widget build(BuildContext context) {
+    final ordered = [...transfers]
+      ..sort((a, b) => b.transferId.compareTo(a.transferId));
+    final visible = ordered.take(6).toList();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(
+              'Aktarımlar',
+              style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.w700,
+                color: const Color(0xFFF4F7FC),
+              ),
+            ),
+            const Icon(Icons.swap_vert_rounded, color: Color(0xFF8B7CFF)),
+          ],
+        ),
+        const SizedBox(height: 12),
+        ...visible.map(
+          (transfer) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: _TransferProgressCard(transfer: transfer),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _TransferProgressCard extends StatelessWidget {
+  const _TransferProgressCard({required this.transfer});
+
+  final TransferProgress transfer;
+
+  bool get isSending => transfer.direction == 'sent';
+  bool get isActive => transfer.state == 'active';
+  bool get isFailed => transfer.state == 'failed';
+  bool get isCompleted => transfer.state == 'completed';
+
+  Color get accent {
+    if (isFailed) return const Color(0xFFFF647C);
+    if (isCompleted) return const Color(0xFF45D6A0);
+    return isSending ? const Color(0xFF55D9F5) : const Color(0xFF8B7CFF);
+  }
+
+  String get status {
+    if (isFailed) return 'Aktarım başarısız';
+    if (isCompleted) return 'Tamamlandı';
+    return isSending ? 'Gönderiliyor...' : 'Alınıyor...';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final total = transfer.totalBytes.toDouble();
+    final completed = transfer.transferredBytes.toDouble();
+    final ratio = total == 0
+        ? (isCompleted ? 1.0 : 0.0)
+        : (completed / total).clamp(0.0, 1.0).toDouble();
+    final percent = (ratio * 100).round();
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(15, 14, 15, 13),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: accent.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(13),
+                  ),
+                  child: Icon(
+                    isSending
+                        ? Icons.arrow_upward_rounded
+                        : Icons.arrow_downward_rounded,
+                    color: accent,
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        transfer.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        isSending ? 'Gönderilen' : 'Alınan',
+                        style: TextStyle(color: accent, fontSize: 12),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Text(
+                  '$percent%',
+                  style: TextStyle(color: accent, fontWeight: FontWeight.w700),
+                ),
+              ],
+            ),
+            const SizedBox(height: 13),
+            TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: ratio),
+              duration: const Duration(milliseconds: 260),
+              curve: Curves.easeOutCubic,
+              builder: (context, value, child) => ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: LinearProgressIndicator(
+                  value: value,
+                  minHeight: 7,
+                  backgroundColor: const Color(0xFF252D3A),
+                  valueColor: AlwaysStoppedAnimation<Color>(accent),
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  '${_formatReadableBytes(transfer.transferredBytes)} / ${_formatReadableBytes(transfer.totalBytes)}',
+                  style: const TextStyle(
+                    color: Color(0xFF8C98AA),
+                    fontSize: 12,
+                  ),
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (isActive) ...[
+                      SizedBox(
+                        width: 11,
+                        height: 11,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.7,
+                          color: accent,
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Text(status, style: TextStyle(color: accent, fontSize: 12)),
+                  ],
                 ),
               ],
             ),

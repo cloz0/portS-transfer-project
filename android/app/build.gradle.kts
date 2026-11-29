@@ -6,7 +6,8 @@ plugins {
 
 android {
     namespace = "dev.transferproject.transfer_app"
-    compileSdk = flutter.compileSdkVersion
+    // file_picker Android plugin requires API 36 or newer at compile time.
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

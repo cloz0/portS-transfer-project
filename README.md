@@ -10,10 +10,15 @@ Uqzela, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlant�
 - Gelen eşleştirme isteğini kabul etme veya reddetme
 - Noise XX protokolüyle şifreli eşleştirme oturumu
 - İki tarafta karşılaştırılabilen güvenlik kodu
+- Eşleşmiş cihaz üzerinden dosya seçip gönderme
+- Gelen dosya teklifini kabul etme veya reddetme
+- Dosyaları şifreli parçalara bölerek aktarma
+- Gönderilen ve alınan dosyalar için gerçek aktarım ilerleme çubuğu
+- Android'de dosya seçici açılırken bağlantıyı koruyan foreground servis
 - Koyu temalı, responsive Flutter arayüzü
 - Yenileme, bağlantı ve eşleştirme durumları için animasyonlar
 
-Dosya seçme ve dosya aktarımı henüz uygulanmamıştır.
+Dosya aktarımı teklif, kabul/reddetme ve şifreli parça aktarımı akışını destekler. Aktarım sırasında iki tarafta da gönderilen/alınan miktar ve yüzde gösterilir. Aktarımı iptal etme ve kalıcı aktarım geçmişi henüz eklenmemiştir.
 
 ## Güvenlik durumu
 
@@ -37,6 +42,7 @@ Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bak
 4. Karşı cihaz isteği kabul eder veya reddeder.
 5. Kabul öncesinde iki cihazdaki güvenlik kodu karşılaştırılır.
 6. Kabul edilirse şifreli eşleştirme oturumu tamamlanır.
+7. Eşleşme sonrasında dosya gönderme veya gelen dosyayı kaydetme seçilir; aktarım ilerlemesi iki tarafta da gösterilir.
 
 İletişim için sabit TCP portu `39871` kullanılır. Okul, şirket veya misafir ağları cihazlar arası bağlantıyı ya da mDNS trafiğini engelleyebilir.
 
@@ -70,7 +76,7 @@ flutter build apk --release
 APK şu klasöre oluşturulur:
 
 ```text
-build/app/outputs/flutter-apk/app-release.apk
+build/app/outputs/apk/release/app-release.apk
 ```
 
 Geliştirme/debug APK’sı için:
@@ -82,7 +88,7 @@ flutter build apk --debug
 Debug APK’nın konumu:
 
 ```text
-build/app/outputs/flutter-apk/app-debug.apk
+build/app/outputs/apk/debug/app-debug.apk
 ```
 
 ## Linux uygulaması oluşturma

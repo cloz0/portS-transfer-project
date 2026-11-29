@@ -28,13 +28,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool dco_decode_bool(dynamic raw);
 
   @protected
+  DeviceSessionEvent dco_decode_device_session_event(dynamic raw);
+
+  @protected
   DiscoveredDevice dco_decode_discovered_device(dynamic raw);
+
+  @protected
+  IncomingFileOffer dco_decode_incoming_file_offer(dynamic raw);
 
   @protected
   IncomingPairingRequest dco_decode_incoming_pairing_request(dynamic raw);
 
   @protected
+  List<DeviceSessionEvent> dco_decode_list_device_session_event(dynamic raw);
+
+  @protected
   List<DiscoveredDevice> dco_decode_list_discovered_device(dynamic raw);
+
+  @protected
+  List<IncomingFileOffer> dco_decode_list_incoming_file_offer(dynamic raw);
 
   @protected
   List<IncomingPairingRequest> dco_decode_list_incoming_pairing_request(
@@ -45,10 +57,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List dco_decode_list_prim_u_8_strict(dynamic raw);
 
   @protected
+  List<TransferProgress> dco_decode_list_transfer_progress(dynamic raw);
+
+  @protected
+  TransferProgress dco_decode_transfer_progress(dynamic raw);
+
+  @protected
   int dco_decode_u_16(dynamic raw);
 
   @protected
   int dco_decode_u_32(dynamic raw);
+
+  @protected
+  BigInt dco_decode_u_64(dynamic raw);
 
   @protected
   int dco_decode_u_8(dynamic raw);
@@ -63,7 +84,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  DeviceSessionEvent sse_decode_device_session_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   DiscoveredDevice sse_decode_discovered_device(SseDeserializer deserializer);
+
+  @protected
+  IncomingFileOffer sse_decode_incoming_file_offer(
+    SseDeserializer deserializer,
+  );
 
   @protected
   IncomingPairingRequest sse_decode_incoming_pairing_request(
@@ -71,7 +102,17 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  List<DeviceSessionEvent> sse_decode_list_device_session_event(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<DiscoveredDevice> sse_decode_list_discovered_device(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<IncomingFileOffer> sse_decode_list_incoming_file_offer(
     SseDeserializer deserializer,
   );
 
@@ -84,10 +125,21 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   Uint8List sse_decode_list_prim_u_8_strict(SseDeserializer deserializer);
 
   @protected
+  List<TransferProgress> sse_decode_list_transfer_progress(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  TransferProgress sse_decode_transfer_progress(SseDeserializer deserializer);
+
+  @protected
   int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_32(SseDeserializer deserializer);
+
+  @protected
+  BigInt sse_decode_u_64(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_8(SseDeserializer deserializer);
@@ -105,8 +157,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_bool(bool self, SseSerializer serializer);
 
   @protected
+  void sse_encode_device_session_event(
+    DeviceSessionEvent self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_discovered_device(
     DiscoveredDevice self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_incoming_file_offer(
+    IncomingFileOffer self,
     SseSerializer serializer,
   );
 
@@ -117,8 +181,20 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_device_session_event(
+    List<DeviceSessionEvent> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_discovered_device(
     List<DiscoveredDevice> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_incoming_file_offer(
+    List<IncomingFileOffer> self,
     SseSerializer serializer,
   );
 
@@ -135,10 +211,25 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_list_transfer_progress(
+    List<TransferProgress> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_transfer_progress(
+    TransferProgress self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_u_16(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_32(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_u_64(BigInt self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_8(int self, SseSerializer serializer);

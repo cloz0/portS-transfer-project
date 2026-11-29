@@ -7,9 +7,13 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `is_private_ipv4`, `local_service_slot`, `read_frame`, `security_code`, `write_bytes`, `write_frame`
-// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `LocalService`, `PairingDecisionWire`, `PairingHandshakeWire`, `PairingRequestWire`, `PendingPairing`
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+// These functions are ignored because they are not marked as `pub`: `is_private_ipv4`, `local_service_slot`, `read_encrypted_payload`, `read_encrypted`, `read_frame`, `security_code`, `set_transfer_state`, `start_transfer_progress`, `transfer_progress_slot`, `try_read_frame`, `unique_id`, `update_transfer_progress`, `write_bytes`, `write_encrypted`, `write_frame`
+// These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `FileChunkWire`, `FileDecisionWire`, `FileOfferWire`, `FileResultWire`, `LocalService`, `PairingDecisionWire`, `PairingHandshakeWire`, `PairingRequestWire`, `PendingFileOffer`, `PendingPairing`, `SecureSession`, `SessionControlWire`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+
+/// Returns active and recently completed file transfers.
+Future<List<TransferProgress>> pollTransferProgress() =>
+    RustLib.instance.api.crateApiPollTransferProgress();
 
 /// Returns the discovery protocol version used by the Rust core.
 Future<String> protocolVersion() =>
@@ -57,6 +61,33 @@ Future<void> respondToPairingRequest({
   accepted: accepted,
 );
 
+/// Removes an accepted session and any pending file offers for a device.
+Future<void> forgetDevice({required String deviceId}) =>
+    RustLib.instance.api.crateApiForgetDevice(deviceId: deviceId);
+
+/// Sends one file over an already accepted encrypted session.
+Future<void> sendFile({required String deviceId, required String path}) =>
+    RustLib.instance.api.crateApiSendFile(deviceId: deviceId, path: path);
+
+/// Returns file offers received through accepted encrypted sessions.
+Future<List<IncomingFileOffer>> pollFileOffers() =>
+    RustLib.instance.api.crateApiPollFileOffers();
+
+/// Returns session state changes received from paired devices.
+Future<List<DeviceSessionEvent>> pollSessionEvents() =>
+    RustLib.instance.api.crateApiPollSessionEvents();
+
+/// Accepts or rejects a file offer and, when accepted, writes it to disk.
+Future<void> respondToFileOffer({
+  required String requestId,
+  required String destinationPath,
+  required bool accepted,
+}) => RustLib.instance.api.crateApiRespondToFileOffer(
+  requestId: requestId,
+  destinationPath: destinationPath,
+  accepted: accepted,
+);
+
 /// Returns pending pairing requests without accepting them automatically.
 Future<List<IncomingPairingRequest>> pollPairingRequests() =>
     RustLib.instance.api.crateApiPollPairingRequests();
@@ -67,6 +98,24 @@ Future<List<IncomingPairingRequest>> pollPairingRequests() =>
 /// version are returned. Discovery metadata is not trusted for authorization.
 Future<List<DiscoveredDevice>> discoverDevices({required int timeoutMs}) =>
     RustLib.instance.api.crateApiDiscoverDevices(timeoutMs: timeoutMs);
+
+class DeviceSessionEvent {
+  final String deviceId;
+  final String kind;
+
+  const DeviceSessionEvent({required this.deviceId, required this.kind});
+
+  @override
+  int get hashCode => deviceId.hashCode ^ kind.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DeviceSessionEvent &&
+          runtimeType == other.runtimeType &&
+          deviceId == other.deviceId &&
+          kind == other.kind;
+}
 
 class DiscoveredDevice {
   final String name;
@@ -107,6 +156,37 @@ class DiscoveredDevice {
           protocolVersion == other.protocolVersion;
 }
 
+class IncomingFileOffer {
+  final String requestId;
+  final String deviceId;
+  final String fileName;
+  final BigInt fileSize;
+
+  const IncomingFileOffer({
+    required this.requestId,
+    required this.deviceId,
+    required this.fileName,
+    required this.fileSize,
+  });
+
+  @override
+  int get hashCode =>
+      requestId.hashCode ^
+      deviceId.hashCode ^
+      fileName.hashCode ^
+      fileSize.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is IncomingFileOffer &&
+          runtimeType == other.runtimeType &&
+          requestId == other.requestId &&
+          deviceId == other.deviceId &&
+          fileName == other.fileName &&
+          fileSize == other.fileSize;
+}
+
 class IncomingPairingRequest {
   final String requestId;
   final String deviceId;
@@ -144,4 +224,47 @@ class IncomingPairingRequest {
           protocolVersion == other.protocolVersion &&
           address == other.address &&
           securityCode == other.securityCode;
+}
+
+class TransferProgress {
+  final String transferId;
+  final String deviceId;
+  final String fileName;
+  final BigInt transferredBytes;
+  final BigInt totalBytes;
+  final String direction;
+  final String state;
+
+  const TransferProgress({
+    required this.transferId,
+    required this.deviceId,
+    required this.fileName,
+    required this.transferredBytes,
+    required this.totalBytes,
+    required this.direction,
+    required this.state,
+  });
+
+  @override
+  int get hashCode =>
+      transferId.hashCode ^
+      deviceId.hashCode ^
+      fileName.hashCode ^
+      transferredBytes.hashCode ^
+      totalBytes.hashCode ^
+      direction.hashCode ^
+      state.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is TransferProgress &&
+          runtimeType == other.runtimeType &&
+          transferId == other.transferId &&
+          deviceId == other.deviceId &&
+          fileName == other.fileName &&
+          transferredBytes == other.transferredBytes &&
+          totalBytes == other.totalBytes &&
+          direction == other.direction &&
+          state == other.state;
 }

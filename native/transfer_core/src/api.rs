@@ -1,16 +1,22 @@
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
-use snow::{Builder, HandshakeState};
+use snow::{Builder, HandshakeState, TransportState};
 
 const MAX_FRAME_SIZE: usize = 16 * 1024;
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(60);
 const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
+// File chunks are JSON-encoded before encryption, so the byte array expands
+// substantially. Keep the plaintext comfortably below MAX_FRAME_SIZE.
+const FILE_CHUNK_SIZE: usize = 1024;
+const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
@@ -30,6 +36,31 @@ pub struct IncomingPairingRequest {
     pub protocol_version: String,
     pub address: String,
     pub security_code: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct IncomingFileOffer {
+    pub request_id: String,
+    pub device_id: String,
+    pub file_name: String,
+    pub file_size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DeviceSessionEvent {
+    pub device_id: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferProgress {
+    pub transfer_id: String,
+    pub device_id: String,
+    pub file_name: String,
+    pub transferred_bytes: u64,
+    pub total_bytes: u64,
+    pub direction: String,
+    pub state: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,23 +83,129 @@ struct PairingHandshakeWire {
 struct PairingDecisionWire {
     accepted: bool,
     reason: String,
+    device_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileOfferWire {
+    kind: String,
+    request_id: String,
+    file_name: String,
+    file_size: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileDecisionWire {
+    kind: String,
+    accepted: bool,
+    reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileChunkWire {
+    kind: String,
+    request_id: String,
+    offset: u64,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct FileResultWire {
+    kind: String,
+    ok: bool,
+    reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SessionControlWire {
+    kind: String,
 }
 
 struct PendingPairing {
     stream: TcpStream,
     handshake: HandshakeState,
+    device_id: String,
+}
+
+struct SecureSession {
+    stream: TcpStream,
+    transport: TransportState,
+    device_id: String,
+    read_buffer: Vec<u8>,
+}
+
+struct PendingFileOffer {
+    device_id: String,
+    offer: IncomingFileOffer,
 }
 
 struct LocalService {
     daemon: ServiceDaemon,
     listener: TcpListener,
+    device_id: String,
     pending: BTreeMap<String, PendingPairing>,
+    sessions: BTreeMap<String, SecureSession>,
+    pending_file_offers: BTreeMap<String, PendingFileOffer>,
+    session_events: Vec<DeviceSessionEvent>,
 }
 
 static LOCAL_SERVICE: OnceLock<Mutex<Option<LocalService>>> = OnceLock::new();
+static TRANSFER_PROGRESS: OnceLock<Mutex<BTreeMap<String, TransferProgress>>> = OnceLock::new();
 
 fn local_service_slot() -> &'static Mutex<Option<LocalService>> {
     LOCAL_SERVICE.get_or_init(|| Mutex::new(None))
+}
+
+fn transfer_progress_slot() -> &'static Mutex<BTreeMap<String, TransferProgress>> {
+    TRANSFER_PROGRESS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn start_transfer_progress(
+    transfer_id: &str,
+    device_id: &str,
+    file_name: &str,
+    total_bytes: u64,
+    direction: &str,
+) {
+    if let Ok(mut progress) = transfer_progress_slot().lock() {
+        progress.insert(
+            transfer_id.to_owned(),
+            TransferProgress {
+                transfer_id: transfer_id.to_owned(),
+                device_id: device_id.to_owned(),
+                file_name: file_name.to_owned(),
+                transferred_bytes: 0,
+                total_bytes,
+                direction: direction.to_owned(),
+                state: "active".to_owned(),
+            },
+        );
+    }
+}
+
+fn update_transfer_progress(transfer_id: &str, transferred_bytes: u64, state: &str) {
+    if let Ok(mut progress) = transfer_progress_slot().lock() {
+        if let Some(item) = progress.get_mut(transfer_id) {
+            item.transferred_bytes = transferred_bytes.min(item.total_bytes);
+            item.state = state.to_owned();
+        }
+    }
+}
+
+fn set_transfer_state(transfer_id: &str, state: &str) {
+    if let Ok(mut progress) = transfer_progress_slot().lock() {
+        if let Some(item) = progress.get_mut(transfer_id) {
+            item.state = state.to_owned();
+        }
+    }
+}
+
+/// Returns active and recently completed file transfers.
+pub fn poll_transfer_progress() -> Result<Vec<TransferProgress>, String> {
+    let progress = transfer_progress_slot()
+        .lock()
+        .map_err(|_| "Aktarım ilerlemesi okunamıyor".to_owned())?;
+    Ok(progress.values().cloned().collect())
 }
 
 /// Returns the discovery protocol version used by the Rust core.
@@ -140,7 +277,11 @@ pub fn start_local_service(
     *slot = Some(LocalService {
         daemon,
         listener,
+        device_id,
         pending: BTreeMap::new(),
+        sessions: BTreeMap::new(),
+        pending_file_offers: BTreeMap::new(),
+        session_events: Vec::new(),
     });
     Ok(port)
 }
@@ -244,6 +385,24 @@ pub fn send_pairing_request(
     let decision: PairingDecisionWire = serde_json::from_slice(&decision_payload[..length])
         .map_err(|error| format!("Geçersiz eşleştirme cevabı: {error}"))?;
     if decision.accepted {
+        stream
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let mut slot = local_service_slot()
+            .lock()
+            .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+        let service = slot
+            .as_mut()
+            .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+        service.sessions.insert(
+            decision.device_id.clone(),
+            SecureSession {
+                stream,
+                transport,
+                device_id: decision.device_id,
+                read_buffer: Vec::new(),
+            },
+        );
         Ok(security_code)
     } else {
         Err(if decision.reason.is_empty() {
@@ -284,6 +443,7 @@ pub fn respond_to_pairing_request(request_id: String, accepted: bool) -> Result<
         } else {
             "Karşı cihaz isteği reddetti".to_owned()
         },
+        device_id: service.device_id.clone(),
     })
     .map_err(|error| error.to_string())?;
     let mut encrypted = vec![0; MAX_FRAME_SIZE];
@@ -291,7 +451,387 @@ pub fn respond_to_pairing_request(request_id: String, accepted: bool) -> Result<
         .write_message(&decision, &mut encrypted)
         .map_err(|error| format!("Şifreli cevap oluşturulamadı: {error}"))?;
     encrypted.truncate(length);
-    write_frame(&mut pending.stream, &encrypted)
+    write_frame(&mut pending.stream, &encrypted)?;
+    if accepted {
+        pending
+            .stream
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        service.sessions.insert(
+            pending.device_id.clone(),
+            SecureSession {
+                stream: pending.stream,
+                transport,
+                device_id: pending.device_id,
+                read_buffer: Vec::new(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Removes an accepted session and any pending file offers for a device.
+pub fn forget_device(device_id: String) -> Result<(), String> {
+    let mut slot = local_service_slot()
+        .lock()
+        .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+    let service = slot
+        .as_mut()
+        .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    if let Some(session) = service.sessions.get_mut(&device_id) {
+        let _ = session.stream.set_nonblocking(false);
+        let _ = write_encrypted(
+            session,
+            &SessionControlWire {
+                kind: "forget_device".to_owned(),
+            },
+        );
+    }
+    service.sessions.remove(&device_id);
+    service
+        .pending_file_offers
+        .retain(|_, offer| offer.device_id != device_id);
+    Ok(())
+}
+
+/// Sends one file over an already accepted encrypted session.
+pub fn send_file(device_id: String, path: String) -> Result<(), String> {
+    let file_path = Path::new(&path);
+    let file_name = file_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Dosya adı okunamadı".to_owned())?
+        .to_owned();
+    let metadata = std::fs::metadata(file_path).map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("Seçilen yol bir dosya değil".to_owned());
+    }
+    if metadata.len() > MAX_FILE_SIZE {
+        return Err("Dosya 4 GB sınırını aşıyor".to_owned());
+    }
+    let mut file = File::open(file_path).map_err(|error| error.to_string())?;
+    let mut slot = local_service_slot()
+        .lock()
+        .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+    let service = slot
+        .as_mut()
+        .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    let session = service
+        .sessions
+        .get_mut(&device_id)
+        .ok_or_else(|| "Bu cihazla güvenli oturum bulunamadı".to_owned())?;
+    session
+        .stream
+        .set_nonblocking(false)
+        .map_err(|error| error.to_string())?;
+    session
+        .stream
+        .set_read_timeout(Some(PAIRING_TIMEOUT))
+        .map_err(|error| error.to_string())?;
+
+    let request_id = unique_id();
+    start_transfer_progress(
+        &request_id,
+        &device_id,
+        &file_name,
+        metadata.len(),
+        "sent",
+    );
+    let offer = FileOfferWire {
+        kind: "file_offer".to_owned(),
+        request_id: request_id.clone(),
+        file_name: file_name.clone(),
+        file_size: metadata.len(),
+    };
+    let transfer_result = (|| -> Result<(), String> {
+        write_encrypted(session, &offer)?;
+        let decision: FileDecisionWire = read_encrypted(session)?;
+        if !decision.accepted {
+            return Err(if decision.reason.is_empty() {
+                "Dosya aktarımı reddedildi".to_owned()
+            } else {
+                decision.reason
+            });
+        }
+
+        let mut offset = 0_u64;
+        let mut chunk = vec![0_u8; FILE_CHUNK_SIZE];
+        loop {
+            let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
+            if count == 0 {
+                break;
+            }
+            write_encrypted(
+                session,
+                &FileChunkWire {
+                    kind: "file_chunk".to_owned(),
+                    request_id: request_id.clone(),
+                    offset,
+                    data: chunk[..count].to_vec(),
+                },
+            )?;
+            offset += count as u64;
+            update_transfer_progress(&request_id, offset, "active");
+        }
+        write_encrypted(
+            session,
+            &FileResultWire {
+                kind: "file_complete".to_owned(),
+                ok: true,
+                reason: String::new(),
+            },
+        )?;
+        let result: FileResultWire = read_encrypted(session)?;
+        if result.ok {
+            Ok(())
+        } else {
+            Err(if result.reason.is_empty() {
+                "Dosya kaydedilemedi".to_owned()
+            } else {
+                result.reason
+            })
+        }
+    })();
+    let restore_result = session.stream.set_nonblocking(true);
+    match (transfer_result, restore_result) {
+        (Ok(()), Ok(())) => {
+            update_transfer_progress(&request_id, metadata.len(), "completed");
+            Ok(())
+        }
+        (Err(error), _) => {
+            set_transfer_state(&request_id, "failed");
+            Err(error)
+        }
+        (Ok(()), Err(error)) => {
+            set_transfer_state(&request_id, "failed");
+            Err(error.to_string())
+        }
+    }
+}
+
+/// Returns file offers received through accepted encrypted sessions.
+pub fn poll_file_offers() -> Result<Vec<IncomingFileOffer>, String> {
+    let mut slot = local_service_slot()
+        .lock()
+        .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+    let service = slot
+        .as_mut()
+        .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    let mut offers = Vec::new();
+    let mut forgotten_sessions = Vec::new();
+    let mut closed_sessions = Vec::new();
+    let session_ids: Vec<String> = service.sessions.keys().cloned().collect();
+    for session_id in session_ids {
+        let Some(session) = service.sessions.get_mut(&session_id) else {
+            continue;
+        };
+        let encrypted: Vec<u8> = match try_read_frame(&mut session.stream, &mut session.read_buffer)
+        {
+            Ok(Some(encrypted)) => encrypted,
+            Ok(None) => continue,
+            Err(error) if error == "Güvenli oturum kapandı" => {
+                closed_sessions.push(session_id.clone());
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let payload: Vec<u8> = read_encrypted_payload(session, &encrypted)?;
+        let message: serde_json::Value = serde_json::from_slice(&payload)
+            .map_err(|error| format!("Geçersiz oturum mesajı: {error}"))?;
+        if message.get("kind").and_then(serde_json::Value::as_str) == Some("forget_device") {
+            forgotten_sessions.push(session.device_id.clone());
+            continue;
+        }
+        let offer: FileOfferWire = serde_json::from_slice(&payload)
+            .map_err(|error| format!("Geçersiz dosya teklifi: {error}"))?;
+        if offer.kind != "file_offer"
+            || offer.request_id.len() > 128
+            || offer.file_name.len() > 255
+            || offer.file_size > MAX_FILE_SIZE
+        {
+            continue;
+        }
+        let incoming = IncomingFileOffer {
+            request_id: offer.request_id.clone(),
+            device_id: session.device_id.clone(),
+            file_name: offer.file_name,
+            file_size: offer.file_size,
+        };
+        service.pending_file_offers.insert(
+            offer.request_id,
+            PendingFileOffer {
+                device_id: session.device_id.clone(),
+                offer: incoming.clone(),
+            },
+        );
+        offers.push(incoming);
+    }
+    for device_id in forgotten_sessions {
+        service.sessions.remove(&device_id);
+        service
+            .pending_file_offers
+            .retain(|_, offer| offer.device_id != device_id);
+        service.session_events.push(DeviceSessionEvent {
+            device_id,
+            kind: "forgotten".to_owned(),
+        });
+    }
+    for device_id in closed_sessions {
+        service.sessions.remove(&device_id);
+        service
+            .pending_file_offers
+            .retain(|_, offer| offer.device_id != device_id);
+        service.session_events.push(DeviceSessionEvent {
+            device_id,
+            kind: "disconnected".to_owned(),
+        });
+    }
+    Ok(offers)
+}
+
+/// Returns session state changes received from paired devices.
+pub fn poll_session_events() -> Result<Vec<DeviceSessionEvent>, String> {
+    let mut slot = local_service_slot()
+        .lock()
+        .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+    let service = slot
+        .as_mut()
+        .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    Ok(std::mem::take(&mut service.session_events))
+}
+
+/// Accepts or rejects a file offer and, when accepted, writes it to disk.
+pub fn respond_to_file_offer(
+    request_id: String,
+    destination_path: String,
+    accepted: bool,
+) -> Result<(), String> {
+    let mut slot = local_service_slot()
+        .lock()
+        .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
+    let service = slot
+        .as_mut()
+        .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    let pending = service
+        .pending_file_offers
+        .remove(&request_id)
+        .ok_or_else(|| "Dosya teklifi artık beklemede değil".to_owned())?;
+    let session = service
+        .sessions
+        .get_mut(&pending.device_id)
+        .ok_or_else(|| "Bu cihazla güvenli oturum bulunamadı".to_owned())?;
+    session
+        .stream
+        .set_nonblocking(false)
+        .map_err(|error| error.to_string())?;
+    session
+        .stream
+        .set_read_timeout(Some(PAIRING_TIMEOUT))
+        .map_err(|error| error.to_string())?;
+    let mut output = None;
+    if accepted {
+        match File::create(&destination_path) {
+            Ok(file) => output = Some(file),
+            Err(error) => {
+                let reason = format!("Dosya hedefi açılamadı: {error}");
+                let _ = write_encrypted(
+                    session,
+                    &FileDecisionWire {
+                        kind: "file_decision".to_owned(),
+                        accepted: false,
+                        reason: reason.clone(),
+                    },
+                );
+                let _ = session.stream.set_nonblocking(true);
+                return Err(reason);
+            }
+        }
+    }
+    write_encrypted(
+        session,
+        &FileDecisionWire {
+            kind: "file_decision".to_owned(),
+            accepted,
+            reason: if accepted {
+                String::new()
+            } else {
+                "Dosya teklifi reddedildi".to_owned()
+            },
+        },
+    )?;
+    if !accepted {
+        session
+            .stream
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    let mut output = output.ok_or_else(|| "Dosya hedefi hazırlanamadı".to_owned())?;
+    start_transfer_progress(
+        &request_id,
+        &pending.device_id,
+        &pending.offer.file_name,
+        pending.offer.file_size,
+        "received",
+    );
+    let transfer_result = (|| -> Result<(), String> {
+        let mut expected_offset = 0_u64;
+        loop {
+            let encrypted: Vec<u8> = read_frame(&mut session.stream)?;
+            let payload = read_encrypted_payload(session, &encrypted)?;
+            if let Ok(chunk) = serde_json::from_slice::<FileChunkWire>(&payload) {
+                if chunk.kind != "file_chunk"
+                    || chunk.request_id != request_id
+                    || chunk.offset != expected_offset
+                {
+                    return Err("Dosya parçası sırası doğrulanamadı".to_owned());
+                }
+                expected_offset += chunk.data.len() as u64;
+                if expected_offset > pending.offer.file_size {
+                    return Err("Dosya boyutu beklenenden büyük".to_owned());
+                }
+                output
+                    .write_all(&chunk.data)
+                    .map_err(|error| error.to_string())?;
+                update_transfer_progress(&request_id, expected_offset, "active");
+                continue;
+            }
+            let complete: FileResultWire = serde_json::from_slice(&payload)
+                .map_err(|error| format!("Geçersiz dosya sonlandırma mesajı: {error}"))?;
+            if complete.kind != "file_complete"
+                || !complete.ok
+                || expected_offset != pending.offer.file_size
+            {
+                return Err("Dosya aktarımı tamamlanamadı".to_owned());
+            }
+            write_encrypted(
+                session,
+                &FileResultWire {
+                    kind: "file_result".to_owned(),
+                    ok: true,
+                    reason: String::new(),
+                },
+            )?;
+            break;
+        }
+        Ok(())
+    })();
+    let restore_result = session.stream.set_nonblocking(true);
+    match (transfer_result, restore_result) {
+        (Ok(()), Ok(())) => {
+            update_transfer_progress(&request_id, pending.offer.file_size, "completed");
+            Ok(())
+        }
+        (Err(error), _) => {
+            set_transfer_state(&request_id, "failed");
+            Err(error)
+        }
+        (Ok(()), Err(error)) => {
+            set_transfer_state(&request_id, "failed");
+            Err(error.to_string())
+        }
+    }
 }
 
 /// Returns pending pairing requests without accepting them automatically.
@@ -358,7 +898,11 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
             .map_err(|error| error.to_string())?;
         service.pending.insert(
             request.request_id.clone(),
-            PendingPairing { stream, handshake },
+            PendingPairing {
+                stream,
+                handshake,
+                device_id: request.device_id.clone(),
+            },
         );
         requests.push(IncomingPairingRequest {
             request_id: request.request_id,
@@ -375,6 +919,76 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
 fn write_frame<T: Serialize>(stream: &mut TcpStream, value: &T) -> Result<(), String> {
     let payload = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     write_bytes(stream, &payload)
+}
+
+fn write_encrypted<T: Serialize>(session: &mut SecureSession, value: &T) -> Result<(), String> {
+    let payload = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    let mut encrypted = vec![0_u8; MAX_FRAME_SIZE];
+    let length = session
+        .transport
+        .write_message(&payload, &mut encrypted)
+        .map_err(|error| {
+            format!(
+                "Şifreli mesaj oluşturulamadı ({} bayt): {error}",
+                payload.len()
+            )
+        })?;
+    encrypted.truncate(length);
+    write_frame(&mut session.stream, &encrypted)
+}
+
+fn read_encrypted<T: for<'de> Deserialize<'de>>(session: &mut SecureSession) -> Result<T, String> {
+    let encrypted: Vec<u8> = read_frame(&mut session.stream)?;
+    let payload = read_encrypted_payload(session, &encrypted)?;
+    serde_json::from_slice(&payload).map_err(|error| error.to_string())
+}
+
+fn read_encrypted_payload(
+    session: &mut SecureSession,
+    encrypted: &[u8],
+) -> Result<Vec<u8>, String> {
+    let mut payload = vec![0_u8; MAX_FRAME_SIZE];
+    let length = session
+        .transport
+        .read_message(encrypted, &mut payload)
+        .map_err(|error| format!("Şifreli mesaj doğrulanamadı: {error}"))?;
+    payload.truncate(length);
+    Ok(payload)
+}
+
+fn try_read_frame<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<T>, String> {
+    let mut incoming = [0_u8; 8 * 1024];
+    loop {
+        match stream.read(&mut incoming) {
+            Ok(0) => return Err("Güvenli oturum kapandı".to_owned()),
+            Ok(length) => buffer.extend_from_slice(&incoming[..length]),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    if buffer.len() < 4 {
+        return Ok(None);
+    }
+    let length = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    if length > MAX_FRAME_SIZE {
+        return Err("Ağ mesajı çok büyük".to_owned());
+    }
+    if buffer.len() < length + 4 {
+        return Ok(None);
+    }
+    let payload = buffer[4..length + 4].to_vec();
+    buffer.drain(..length + 4);
+    serde_json::from_slice(&payload)
+        .map(Some)
+        .map_err(|error| error.to_string())
 }
 
 fn write_bytes(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
@@ -409,6 +1023,13 @@ fn security_code(hash: &[u8]) -> String {
         .map(|byte| format!("{byte:02X}"))
         .collect::<Vec<_>>()
         .join("-")
+}
+
+fn unique_id() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos().to_string())
+        .unwrap_or_else(|_| "0".to_owned())
 }
 
 /// Searches the local network for Transfer services for a bounded duration.
