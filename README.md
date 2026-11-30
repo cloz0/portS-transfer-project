@@ -24,7 +24,7 @@ Dosya aktarımı teklif, kabul/reddetme ve şifreli parça aktarımı akışın�
 
 Eşleştirme sırasında Noise XX kullanılarak şifreli bir oturum kurulmaya çalışılır. Kullanıcılar, bağlantıyı kabul etmeden önce iki cihazda gösterilen güvenlik kodunu karşılaştırmalıdır.
 
-Bu sürümde kalıcı cihaz kimliği, güvenilir cihaz listesi ve dosya aktarımı bulunmaz. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
+Bu sürümde kalıcı cihaz kimliği ve güvenilir cihaz listesi bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
 
 Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bakın.
 
