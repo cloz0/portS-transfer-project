@@ -1,6 +1,6 @@
 # Güvenlik notu
 
-Uqzela'nın mevcut sürümünde güvenlik kapsamı yalnızca eşleştirme oturumu ile sınırlıdır.
+portS'un mevcut sürümünde güvenlik kapsamı yalnızca eşleştirme oturumu ile sınırlıdır.
 
 ## Uygulananlar
 
@@ -15,7 +15,7 @@ Uqzela'nın mevcut sürümünde güvenlik kapsamı yalnızca eşleştirme oturum
 ## Mevcut sınırlar
 
 - Aktarım iptali, devam ettirme ve aktarım geçmişi henüz uygulanmamıştır.
-- Kalıcı cihaz kimliği ve güvenilir cihaz kaydı yoktur.
+- Kalıcı cihaz kimliği vardır ancak güvenilir cihaz kaydı yoktur.
 - Güvenlik kodu kullanıcı tarafından kontrol edilmelidir; uygulama bunu otomatik doğrulamaz.
 - mDNS keşfi tek başına cihaz kimliği doğrulamaz.
 - Okul, şirket veya misafir ağları cihazlar arası bağlantıyı engelleyebilir.

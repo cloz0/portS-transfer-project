@@ -1,10 +1,10 @@
-# UQZELA
+# portS
 
-Uqzela, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantısı kurmak için geliştirilen Flutter ve Rust tabanlı bir uygulamadır.
+portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantısı kurmak için geliştirilen Flutter ve Rust tabanlı bir uygulamadır.
 
 ## Mevcut özellikler
 
-- Aynı yerel ağdaki Uqzela cihazlarını mDNS ile keşfetme
+- Aynı yerel ağdaki portS cihazlarını mDNS ile keşfetme
 - Android ve Linux üzerinde cihazları listeleme
 - Seçilen cihaza eşleştirme isteği gönderme
 - Gelen eşleştirme isteğini kabul etme veya reddetme
@@ -24,7 +24,7 @@ Dosya aktarımı teklif, kabul/reddetme ve şifreli parça aktarımı akışın�
 
 Eşleştirme sırasında Noise XX kullanılarak şifreli bir oturum kurulmaya çalışılır. Kullanıcılar, bağlantıyı kabul etmeden önce iki cihazda gösterilen güvenlik kodunu karşılaştırmalıdır.
 
-Bu sürümde kalıcı cihaz kimliği ve güvenilir cihaz listesi bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
+Bu sürümde kalıcı cihaz kimliği bulunur ancak güvenilir cihaz listesi bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
 
 Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bakın.
 
@@ -37,7 +37,7 @@ Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bak
 ## Nasıl çalışır?
 
 1. Uygulama açılırken cihaz yerel ağda mDNS üzerinden yayınlanır.
-2. Uygulama aynı ağdaki diğer Uqzela cihazlarını tarar.
+2. Uygulama aynı ağdaki diğer portS cihazlarını tarar.
 3. Listeden bir cihaz seçilip eşleştirme isteği gönderilir.
 4. Karşı cihaz isteği kabul eder veya reddeder.
 5. Kabul öncesinde iki cihazdaki güvenlik kodu karşılaştırılır.

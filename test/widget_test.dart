@@ -9,7 +9,7 @@ void main() {
   ) async {
     await tester.pumpWidget(const TransferApp());
 
-    expect(find.text('Uqzela'), findsOneWidget);
+    expect(find.text('portS'), findsOneWidget);
     expect(find.text('Yakındaki cihazlar'), findsOneWidget);
     expect(find.text('Henüz cihaz yok'), findsOneWidget);
     expect(find.text('Örnek telefon'), findsNothing);

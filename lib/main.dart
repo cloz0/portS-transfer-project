@@ -12,15 +12,16 @@ import 'package:flutter/services.dart';
 import 'bridge/api.dart';
 import 'bridge/frb_generated.dart';
 
+const _pairingPort = 39871;
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   String? rustProtocolVersion;
   String? rustStartupError;
   final platformName = _platformName();
-  final localDeviceId =
-      'transfer-${DateTime.now().millisecondsSinceEpoch % 100000}';
-  final localDeviceName = 'Transfer-$platformName';
+  final localDeviceId = await _loadOrCreateDeviceId();
+  final localDeviceName = 'portS-$platformName';
   try {
     await RustLib.init();
     rustProtocolVersion = await protocolVersion();
@@ -44,6 +45,25 @@ Future<void> main() async {
   );
 }
 
+Future<String> _loadOrCreateDeviceId() async {
+  final fallback = 'transfer-${DateTime.now().millisecondsSinceEpoch % 100000}';
+  try {
+    final directory = await getApplicationSupportDirectory();
+    final file = File(path_util.join(directory.path, 'device-id'));
+    if (await file.exists()) {
+      final stored = (await file.readAsString()).trim();
+      if (RegExp(r'^[A-Za-z][A-Za-z0-9-]{0,14}$').hasMatch(stored)) {
+        return stored;
+      }
+    }
+    await directory.create(recursive: true);
+    await file.writeAsString(fallback, flush: true);
+  } catch (error) {
+    debugPrint('Kalıcı cihaz kimliği oluşturulamadı: $error');
+  }
+  return fallback;
+}
+
 String _platformName() {
   return switch (defaultTargetPlatform) {
     TargetPlatform.android => 'Android',
@@ -55,13 +75,22 @@ String _platformName() {
   };
 }
 
+String _platformFromDeviceName(String name) {
+  final normalized = name.toLowerCase();
+  if (normalized.contains('android')) return 'Android';
+  if (normalized.contains('linux')) return 'Linux';
+  if (normalized.contains('windows')) return 'Windows';
+  if (normalized.contains('mac')) return 'macOS';
+  return 'Bilinmeyen cihaz';
+}
+
 class TransferApp extends StatelessWidget {
   const TransferApp({
     super.key,
     this.rustProtocolVersion,
     this.rustStartupError,
     this.localDeviceId = 'test-device',
-    this.localDeviceName = 'Transfer-Test',
+    this.localDeviceName = 'portS-Test',
   });
 
   final String? rustProtocolVersion;
@@ -72,7 +101,7 @@ class TransferApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'UQZELA',
+      title: 'portS',
       themeMode: ThemeMode.dark,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
@@ -80,7 +109,7 @@ class TransferApp extends StatelessWidget {
           brightness: Brightness.dark,
         ),
         brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF090B10),
+        scaffoldBackgroundColor: const Color(0xFF070B1D),
         useMaterial3: true,
         fontFamily: 'Inter',
         appBarTheme: const AppBarTheme(
@@ -89,7 +118,7 @@ class TransferApp extends StatelessWidget {
           elevation: 0,
         ),
         cardTheme: CardThemeData(
-          color: const Color(0xFF141923),
+          color: const Color(0xFF10172D),
           surfaceTintColor: Colors.transparent,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.all(Radius.circular(18)),
@@ -174,6 +203,22 @@ class Device {
 
 enum ConnectionVisualState { idle, scanning, connecting, connected, rejected }
 
+Color _connectionAccent(ConnectionVisualState state) => switch (state) {
+  ConnectionVisualState.connected => const Color(0xFF48E3A3),
+  ConnectionVisualState.rejected => const Color(0xFFFF536D),
+  ConnectionVisualState.connecting => const Color(0xFFB9A7FF),
+  ConnectionVisualState.scanning => const Color(0xFFEAF8FF),
+  ConnectionVisualState.idle => const Color(0xFF5B75FF),
+};
+
+Color _connectionSecondary(ConnectionVisualState state) => switch (state) {
+  ConnectionVisualState.connected => const Color(0xFF9AF7CA),
+  ConnectionVisualState.rejected => const Color(0xFFFFA0AE),
+  ConnectionVisualState.connecting => const Color(0xFF55D9F5),
+  ConnectionVisualState.scanning => const Color(0xFFBCEEFF),
+  ConnectionVisualState.idle => const Color(0xFF16D7FF),
+};
+
 class DeviceDiscoveryPage extends StatefulWidget {
   const DeviceDiscoveryPage({
     super.key,
@@ -212,6 +257,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   bool pollingFileOffers = false;
   bool pollingTransferProgress = false;
   bool appInBackground = false;
+  String? pendingSharedFilePath;
   final Map<String, TransferProgress> transferProgressById = {};
   late final AnimationController connectionAnimationController;
 
@@ -225,6 +271,12 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     )..repeat();
+    const MethodChannel('uqzela/share').setMethodCallHandler((call) async {
+      if (call.method == 'sharedFile' && call.arguments is String) {
+        await _handleSharedFile(call.arguments as String);
+      }
+    });
+    unawaited(_loadInitialSharedFile());
     if (widget.rustProtocolVersion != null) {
       _scan();
       pairingPollTimer = Timer.periodic(
@@ -239,6 +291,63 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         const Duration(milliseconds: 300),
         (_) => _pollTransferProgress(),
       );
+    }
+  }
+
+  Future<void> _loadInitialSharedFile() async {
+    try {
+      final path = await const MethodChannel('uqzela/share')
+          .invokeMethod<String>('getInitialSharedFile');
+      if (path != null) await _handleSharedFile(path);
+    } catch (error) {
+      debugPrint('Paylaşılan dosya alınamadı: $error');
+    }
+  }
+
+  Future<void> _handleSharedFile(String filePath) async {
+    if (!mounted) return;
+    pendingSharedFilePath = filePath;
+    final device = selectedDevice;
+    if (device != null && pairedDeviceIds.contains(device.deviceId)) {
+      await _sendSharedFile(filePath);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Dosya hazır. Göndermek için eşleşmiş bir cihaz seçin.'),
+      ),
+    );
+  }
+
+  Future<void> _sendSharedFile(String filePath) async {
+    final device = selectedDevice;
+    if (device == null || !pairedDeviceIds.contains(device.deviceId)) return;
+    await _startAndroidKeepAlive();
+    if (!mounted) return;
+    setState(() => isSending = true);
+    try {
+      await sendFile(deviceId: device.deviceId, path: filePath);
+      pendingSharedFilePath = null;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Paylaşılan dosya güvenli şekilde gönderildi.'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Dosya gönderilemedi: $error')));
+    } finally {
+      if (mounted) setState(() => isSending = false);
+    }
+  }
+
+  void _selectDevice(Device device) {
+    setState(() => selectedDevice = device);
+    final sharedPath = pendingSharedFilePath;
+    if (sharedPath != null && pairedDeviceIds.contains(device.deviceId)) {
+      unawaited(_sendSharedFile(sharedPath));
     }
   }
 
@@ -429,6 +538,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         accepted: accepted,
       );
       if (mounted) {
+        if (accepted) _upsertIncomingDevice(request);
         _markDevicePaired(request.deviceId);
         setState(() {
           visualState = accepted
@@ -456,6 +566,9 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
 
   void _markDevicePaired(String deviceId) {
     pairedDeviceIds.add(deviceId);
+    if (selectedDevice?.deviceId == deviceId) {
+      selectedDevice = selectedDevice?.copyWith(isPaired: true);
+    }
     devices = devices
         .map(
           (device) => device.deviceId == deviceId
@@ -465,6 +578,26 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         .toList();
     final known = knownDevices[deviceId];
     if (known != null) knownDevices[deviceId] = known.copyWith(isPaired: true);
+  }
+
+  void _upsertIncomingDevice(IncomingPairingRequest request) {
+    final device = Device(
+      name: request.deviceName,
+      platform: _platformFromDeviceName(request.deviceName),
+      address: request.address,
+      port: _pairingPort,
+      deviceId: request.deviceId,
+      isPaired: false,
+    );
+    knownDevices[device.deviceId] = device;
+    final index = devices.indexWhere(
+      (item) => item.deviceId == device.deviceId,
+    );
+    if (index == -1) {
+      devices = [...devices, device];
+    } else {
+      devices[index] = device;
+    }
   }
 
   void _markDeviceUnpaired(String deviceId) {
@@ -480,6 +613,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         .toList();
     if (selectedDevice?.deviceId == deviceId) {
       selectedDevice = selectedDevice?.copyWith(isPaired: false);
+      visualState = ConnectionVisualState.idle;
     }
   }
 
@@ -582,7 +716,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         final root =
             await getExternalStorageDirectory() ??
             await getApplicationDocumentsDirectory();
-        final directory = Directory(path_util.join(root.path, 'Uqzela'));
+        final directory = Directory(path_util.join(root.path, 'portS'));
         await directory.create(recursive: true);
         destinationPath = path_util.join(directory.path, offer.fileName);
         temporaryAndroidPath = destinationPath;
@@ -649,21 +783,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     );
     final path = result?.files.single.path;
     if (path == null || !mounted) return;
-
-    setState(() => isSending = true);
-    try {
-      await sendFile(deviceId: device.deviceId, path: path);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Dosya güvenli şekilde gönderildi.')),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Dosya gönderilemedi: $error')));
-    } finally {
-      if (mounted) setState(() => isSending = false);
-    }
+    await _sendSharedFile(path);
   }
 
   Future<void> _startAndroidKeepAlive() async {
@@ -700,16 +820,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       await forgetDevice(deviceId: device.deviceId);
       if (!mounted) return;
       setState(() {
-        pairedDeviceIds.remove(device.deviceId);
-        knownDevices[device.deviceId] = device.copyWith(isPaired: false);
-        devices = devices
-            .map(
-              (item) => item.deviceId == device.deviceId
-                  ? item.copyWith(isPaired: false)
-                  : item,
-            )
-            .toList();
-        visualState = ConnectionVisualState.idle;
+        _markDeviceUnpaired(device.deviceId);
       });
       ScaffoldMessenger.of(context)
           .showSnackBar(const SnackBar(content: Text('Eşleşme kaldırıldı.')));
@@ -734,7 +845,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     return Scaffold(
       appBar: AppBar(titleSpacing: 20, title: const _Wordmark()),
       body: RefreshIndicator(
-        color: const Color(0xFF55D9F5),
+        color: const Color(0xFFEAF8FF),
         backgroundColor: const Color(0xFF1B2330),
         displacement: 32,
         onRefresh: _scan,
@@ -743,7 +854,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
             Positioned.fill(
               child: IgnorePointer(
                 child: AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 520),
+                  duration: const Duration(milliseconds: 720),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
                   child: _AmbientNetworkBackground(
@@ -806,13 +917,10 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                               Expanded(
                                 child: Center(
                                   child: AnimatedSwitcher(
-                                    duration: const Duration(milliseconds: 380),
+                                    duration: const Duration(milliseconds: 620),
                                     switchInCurve: Curves.easeOutCubic,
                                     switchOutCurve: Curves.easeInCubic,
-                                    child: KeyedSubtree(
-                                      key: ValueKey(visualState),
-                                      child: hero,
-                                    ),
+                                    child: KeyedSubtree(child: hero),
                                   ),
                                 ),
                               ),
@@ -825,13 +933,10 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                               const SizedBox(height: 12),
                               Center(
                                 child: AnimatedSwitcher(
-                                  duration: const Duration(milliseconds: 380),
+                                  duration: const Duration(milliseconds: 620),
                                   switchInCurve: Curves.easeOutCubic,
                                   switchOutCurve: Curves.easeInCubic,
-                                  child: KeyedSubtree(
-                                    key: ValueKey(visualState),
-                                    child: hero,
-                                  ),
+                                  child: KeyedSubtree(child: hero),
                                 ),
                               ),
                             ],
@@ -897,7 +1002,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                       child: _DeviceCard(
                         device: device,
                         selected: selectedDevice == device,
-                        onTap: () => setState(() => selectedDevice = device),
+                        onTap: () => _selectDevice(device),
                       ),
                     ),
                   ),
@@ -1219,7 +1324,7 @@ class _Wordmark extends StatelessWidget {
             width: 38,
             height: 32,
             child: Image(
-              image: AssetImage('assets/branding/icon.png'),
+              image: AssetImage('assets/branding/portS-logo-transparent.png'),
               fit: BoxFit.cover,
               alignment: Alignment.center,
             ),
@@ -1227,7 +1332,7 @@ class _Wordmark extends StatelessWidget {
         ),
         SizedBox(width: 9),
         Text(
-          'Uqzela',
+          'portS',
           style: TextStyle(
             color: Color(0xFFF4F7FC),
             fontSize: 21,
@@ -1293,12 +1398,8 @@ class _ConnectionHero extends StatelessWidget {
 
   bool get isScanning => state == ConnectionVisualState.scanning;
 
-  Color get accent => switch (state) {
-    ConnectionVisualState.connected => const Color(0xFF45D6A0),
-    ConnectionVisualState.rejected => const Color(0xFFFF647C),
-    ConnectionVisualState.connecting => const Color(0xFF8B7CFF),
-    _ => const Color(0xFF55D9F5),
-  };
+  Color get accent => _connectionAccent(state);
+  Color get secondary => _connectionSecondary(state);
 
   @override
   Widget build(BuildContext context) {
@@ -1324,12 +1425,14 @@ class _ConnectionHero extends StatelessWidget {
                     ),
                   ),
                 ),
-              Container(
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 560),
+                curve: Curves.easeInOutCubic,
                 width: 92,
                 height: 92,
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
-                  color: const Color(0xFF141923),
+                  color: const Color(0xFF0D1428),
                   border: Border.all(color: accent.withValues(alpha: 0.65)),
                   boxShadow: [
                     BoxShadow(
@@ -1339,29 +1442,32 @@ class _ConnectionHero extends StatelessWidget {
                     ),
                   ],
                 ),
-                child: Icon(
-                  state == ConnectionVisualState.connected
-                      ? Icons.check_rounded
-                      : state == ConnectionVisualState.rejected
-                      ? Icons.close_rounded
-                      : state == ConnectionVisualState.connecting
-                      ? Icons.link_rounded
-                      : isScanning
-                      ? Icons.radar_rounded
-                      : deviceCount > 0
-                      ? Icons.hub_rounded
-                      : Icons.wifi_find_rounded,
-                  size: 38,
-                  color: accent,
+                child: TweenAnimationBuilder<Color?>(
+                  tween: ColorTween(end: accent),
+                  duration: const Duration(milliseconds: 560),
+                  curve: Curves.easeInOutCubic,
+                  builder: (context, color, child) => Icon(
+                    state == ConnectionVisualState.connected
+                        ? Icons.check_rounded
+                        : state == ConnectionVisualState.rejected
+                        ? Icons.close_rounded
+                        : state == ConnectionVisualState.connecting
+                        ? Icons.link_rounded
+                        : isScanning
+                        ? Icons.radar_rounded
+                        : deviceCount > 0
+                        ? Icons.hub_rounded
+                        : Icons.wifi_find_rounded,
+                    size: 38,
+                    color: color,
+                  ),
                 ),
               ),
               Positioned(
                 top: 13,
                 right: 22,
                 child: _ConnectionDot(
-                  color: state == ConnectionVisualState.rejected
-                      ? const Color(0xFFFF647C)
-                      : const Color(0xFF8B7CFF),
+                  color: secondary,
                   offset: isScanning ? animation.value * 10 : 0,
                 ),
               ),
@@ -1410,18 +1516,8 @@ class _AmbientNetworkPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     final phase = animation.value * math.pi * 2;
-    final primary = switch (state) {
-      ConnectionVisualState.connected => const Color(0xFF45D6A0),
-      ConnectionVisualState.rejected => const Color(0xFFFF647C),
-      ConnectionVisualState.connecting => const Color(0xFF8B7CFF),
-      _ => const Color(0xFF55D9F5),
-    };
-    final secondary = switch (state) {
-      ConnectionVisualState.connected => const Color(0xFF55D9F5),
-      ConnectionVisualState.rejected => const Color(0xFFFF8A9B),
-      ConnectionVisualState.connecting => const Color(0xFF55D9F5),
-      _ => const Color(0xFF8B7CFF),
-    };
+    final primary = _connectionAccent(state);
+    final secondary = _connectionSecondary(state);
     final isRejected = state == ConnectionVisualState.rejected;
     final glows = [
       (
@@ -1549,7 +1645,7 @@ class _ScanningCard extends StatelessWidget {
               height: 22,
               child: CircularProgressIndicator(
                 strokeWidth: 2.4,
-                color: Color(0xFF55D9F5),
+                color: Color(0xFFEAF8FF),
               ),
             ),
             const SizedBox(width: 14),
@@ -1604,7 +1700,7 @@ class _EmptyDevicesCard extends StatelessWidget {
                   Text('Henüz cihaz yok'),
                   SizedBox(height: 4),
                   Text(
-                    'Aynı Wi‑Fi ağında Uqzela açık mı?',
+                    'Aynı Wi‑Fi ağında portS açık mı?',
                     style: TextStyle(color: Color(0xFF8C98AA), fontSize: 12),
                   ),
                 ],
@@ -1678,14 +1774,34 @@ class _DeviceCard extends StatelessWidget {
                   ],
                 ),
               ),
-              AnimatedContainer(
-                duration: const Duration(milliseconds: 220),
-                width: 24,
-                height: 24,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: accent, width: selected ? 7 : 2),
-                ),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Text(
+                    device.isPaired ? 'Bağlı' : 'Bağlı değil',
+                    style: TextStyle(
+                      color: device.isPaired
+                          ? const Color(0xFF45D6A0)
+                          : const Color(0xFF8C98AA),
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: accent,
+                        width: selected ? 7 : 2,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ],
           ),

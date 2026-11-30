@@ -19,7 +19,7 @@ class UqzelaKeepAliveService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Uqzela bağlantısı",
+                "portS bağlantısı",
                 NotificationManager.IMPORTANCE_LOW,
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -29,7 +29,7 @@ class UqzelaKeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(this, CHANNEL_ID)
-                .setContentTitle("Uqzela bağlantısı aktif")
+                .setContentTitle("portS bağlantısı aktif")
                 .setContentText("Güvenli cihaz bağlantısı korunuyor")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setOngoing(true)
@@ -37,7 +37,7 @@ class UqzelaKeepAliveService : Service() {
         } else {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
-                .setContentTitle("Uqzela bağlantısı aktif")
+                .setContentTitle("portS bağlantısı aktif")
                 .setContentText("Güvenli cihaz bağlantısı korunuyor")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setOngoing(true)
