@@ -8,9 +8,9 @@ import android.content.Intent
 import android.os.Build
 import android.os.IBinder
 
-class UqzelaKeepAliveService : Service() {
+class PortSKeepAliveService : Service() {
     companion object {
-        private const val CHANNEL_ID = "uqzela_connection"
+        private const val CHANNEL_ID = "ports_connection"
         private const val NOTIFICATION_ID = 39871
     }
 
@@ -44,7 +44,23 @@ class UqzelaKeepAliveService : Service() {
                 .build()
         }
         startForeground(NOTIFICATION_ID, notification)
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopSelf()
+        super.onTaskRemoved(rootIntent)
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
+    override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -13,6 +13,7 @@ import 'bridge/api.dart';
 import 'bridge/frb_generated.dart';
 
 const _pairingPort = 39871;
+const _androidFilesChannel = MethodChannel('ports/files');
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,13 +47,13 @@ Future<void> main() async {
 }
 
 Future<String> _loadOrCreateDeviceId() async {
-  final fallback = 'transfer-${DateTime.now().millisecondsSinceEpoch % 100000}';
+  final fallback = _newDeviceId();
   try {
     final directory = await getApplicationSupportDirectory();
     final file = File(path_util.join(directory.path, 'device-id'));
     if (await file.exists()) {
       final stored = (await file.readAsString()).trim();
-      if (RegExp(r'^[A-Za-z][A-Za-z0-9-]{0,14}$').hasMatch(stored)) {
+      if (RegExp(r'^transfer-[0-9a-f]{32}$').hasMatch(stored)) {
         return stored;
       }
     }
@@ -62,6 +63,17 @@ Future<String> _loadOrCreateDeviceId() async {
     debugPrint('Kalıcı cihaz kimliği oluşturulamadı: $error');
   }
   return fallback;
+}
+
+String _newDeviceId() {
+  final bytes = List<int>.generate(
+    16,
+    (_) => math.Random.secure().nextInt(256),
+  );
+  final hex = bytes
+      .map((byte) => byte.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return 'transfer-$hex';
 }
 
 String _platformName() {
@@ -271,7 +283,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       vsync: this,
       duration: const Duration(milliseconds: 1800),
     )..repeat();
-    const MethodChannel('uqzela/share').setMethodCallHandler((call) async {
+    const MethodChannel('ports/share').setMethodCallHandler((call) async {
       if (call.method == 'sharedFile' && call.arguments is String) {
         await _handleSharedFile(call.arguments as String);
       }
@@ -296,7 +308,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
 
   Future<void> _loadInitialSharedFile() async {
     try {
-      final path = await const MethodChannel('uqzela/share')
+      final path = await const MethodChannel('ports/share')
           .invokeMethod<String>('getInitialSharedFile');
       if (path != null) await _handleSharedFile(path);
     } catch (error) {
@@ -322,7 +334,6 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   Future<void> _sendSharedFile(String filePath) async {
     final device = selectedDevice;
     if (device == null || !pairedDeviceIds.contains(device.deviceId)) return;
-    await _startAndroidKeepAlive();
     if (!mounted) return;
     setState(() => isSending = true);
     try {
@@ -357,6 +368,8 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     pairingPollTimer?.cancel();
     filePollTimer?.cancel();
     transferProgressTimer?.cancel();
+    unawaited(stopLocalService());
+    unawaited(_stopAndroidKeepAlive());
     connectionAnimationController.dispose();
     super.dispose();
   }
@@ -364,6 +377,14 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     appInBackground = state != AppLifecycleState.resumed;
+    if (state == AppLifecycleState.detached) {
+      unawaited(stopLocalService());
+      unawaited(_stopAndroidKeepAlive());
+      return;
+    }
+    if (appInBackground && pairedDeviceIds.isNotEmpty) {
+      unawaited(_startAndroidKeepAlive());
+    }
     if (!appInBackground && widget.rustProtocolVersion != null) {
       unawaited(_pollPairingRequests());
       unawaited(_pollFileOffers());
@@ -509,26 +530,47 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     IncomingPairingRequest request,
   ) async {
     if (!mounted) return;
+    var codeConfirmed = false;
     var accepted = await showDialog<bool>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Gelen eşleştirme isteği'),
-        content: Text(
-          '${request.deviceName} (${request.address}) cihazı eşleşmek istiyor.\n\n'
-          'Güvenlik kodu: ${request.securityCode}\n\n'
-          'Bu kodu karşı cihazdaki kodla karşılaştır. '
-          'İsteği yalnızca kod aynıysa ve tanıdığın cihazdan geldiyse kabul et.',
+      builder: (context) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: const Text('Gelen eşleştirme isteği'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '${request.deviceName} (${request.address}) cihazı eşleşmek istiyor.\n\n'
+                'Güvenlik kodu: ${request.securityCode}\n\n'
+                'Bu kodu karşı cihazdaki kodla karşılaştır. '
+                'İsteği yalnızca kod aynıysa ve tanıdığın cihazdan geldiyse kabul et.',
+              ),
+              const SizedBox(height: 12),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                value: codeConfirmed,
+                onChanged: (value) {
+                  setDialogState(() => codeConfirmed = value ?? false);
+                },
+                title: const Text('Güvenlik kodunu karşılaştırdım'),
+                controlAffinity: ListTileControlAffinity.leading,
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Reddet'),
+            ),
+            FilledButton(
+              onPressed: codeConfirmed
+                  ? () => Navigator.pop(context, true)
+                  : null,
+              child: const Text('Kabul et'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('Reddet'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Kabul et'),
-          ),
-        ],
       ),
     );
     if (!mounted || accepted == null) return;
@@ -538,8 +580,10 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
         accepted: accepted,
       );
       if (mounted) {
-        if (accepted) _upsertIncomingDevice(request);
-        _markDevicePaired(request.deviceId);
+        if (accepted) {
+          _upsertIncomingDevice(request);
+          _markDevicePaired(request.deviceId);
+        }
         setState(() {
           visualState = accepted
               ? ConnectionVisualState.connected
@@ -566,6 +610,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
 
   void _markDevicePaired(String deviceId) {
     pairedDeviceIds.add(deviceId);
+    unawaited(_startAndroidKeepAlive());
     if (selectedDevice?.deviceId == deviceId) {
       selectedDevice = selectedDevice?.copyWith(isPaired: true);
     }
@@ -602,6 +647,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
 
   void _markDeviceUnpaired(String deviceId) {
     pairedDeviceIds.remove(deviceId);
+    if (pairedDeviceIds.isEmpty) unawaited(_stopAndroidKeepAlive());
     final known = knownDevices[deviceId];
     if (known != null) knownDevices[deviceId] = known.copyWith(isPaired: false);
     devices = devices
@@ -630,6 +676,10 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       for (final offer in offers) {
         if (seenFileOffers.contains(offer.requestId)) continue;
         seenFileOffers.add(offer.requestId);
+        if (pairedDeviceIds.contains(offer.deviceId)) {
+          unawaited(_autoAcceptIncomingFileOffer(offer));
+          continue;
+        }
         if (showingFileDialog) continue;
         showingFileDialog = true;
         await _showIncomingFileOffer(offer);
@@ -682,9 +732,22 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     }
   }
 
+  Future<void> _cancelTransfer(TransferProgress transfer) async {
+    try {
+      await cancelTransfer(transferId: transfer.transferId);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Aktarım iptal ediliyor: ${transfer.fileName}')),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Aktarım iptal edilemedi: $error')),
+      );
+    }
+  }
+
   Future<void> _showIncomingFileOffer(IncomingFileOffer offer) async {
-    if (!mounted) return;
-    await _startAndroidKeepAlive();
     if (!mounted) return;
     final accepted = await showDialog<bool>(
       context: context,
@@ -707,76 +770,228 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
       ),
     );
     if (!mounted) return;
-    var shouldAccept = accepted ?? false;
-
-    var destinationPath = '';
-    var temporaryAndroidPath = '';
-    if (shouldAccept) {
-      if (defaultTargetPlatform == TargetPlatform.android) {
-        final root =
-            await getExternalStorageDirectory() ??
-            await getApplicationDocumentsDirectory();
-        final directory = Directory(path_util.join(root.path, 'portS'));
-        await directory.create(recursive: true);
-        destinationPath = path_util.join(directory.path, offer.fileName);
-        temporaryAndroidPath = destinationPath;
-      } else {
-        final directory = await FilePicker.platform.getDirectoryPath(
-          dialogTitle: 'Dosyanın kaydedileceği klasörü seç',
-        );
-        destinationPath = directory == null
-            ? ''
-            : path_util.join(directory, offer.fileName);
-      }
-      if (destinationPath.isEmpty) shouldAccept = false;
-    }
-    try {
+    if (accepted != true) {
       await respondToFileOffer(
         requestId: offer.requestId,
-        destinationPath: destinationPath,
-        accepted: shouldAccept,
+        destinationPath: '',
+        accepted: false,
       );
-      if (!mounted) return;
-      if (shouldAccept && temporaryAndroidPath.isNotEmpty) {
-        final temporaryFile = File(temporaryAndroidPath);
-        final fileSize = await temporaryFile.length();
-        if (fileSize <= 64 * 1024 * 1024) {
-          final bytes = await temporaryFile.readAsBytes();
-          final exportedPath = await FilePicker.platform.saveFile(
-            fileName: offer.fileName,
-            bytes: bytes,
+      return;
+    }
+    await _receiveIncomingFile(offer, automatic: false);
+  }
+
+  Future<void> _autoAcceptIncomingFileOffer(IncomingFileOffer offer) async {
+    try {
+      await _receiveIncomingFile(offer, automatic: true);
+    } catch (error) {
+      debugPrint('Eşleşmiş cihazdan dosya alınamadı: $error');
+    }
+  }
+
+  Future<void> _receiveIncomingFile(
+    IncomingFileOffer offer, {
+    required bool automatic,
+  }) async {
+    var destinationPath = '';
+    var temporaryAndroidPath = '';
+    String? androidTreeUri;
+    if (automatic) {
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        androidTreeUri = await _loadOrChooseAndroidReceiveDirectory();
+        if (androidTreeUri == null) {
+          await respondToFileOffer(
+            requestId: offer.requestId,
+            destinationPath: '',
+            accepted: false,
           );
-          if (exportedPath != null && exportedPath.isNotEmpty) {
-            await temporaryFile.delete();
-            if (!mounted) return;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(content: Text('Dosya kaydedildi: $exportedPath')),
-            );
-            return;
-          }
+          return;
+        }
+        final temporaryDirectory = await getTemporaryDirectory();
+        destinationPath = await _availableReceivePath(
+          temporaryDirectory,
+          offer.fileName,
+        );
+      } else {
+        final directory = await _loadOrChooseReceiveDirectory();
+        if (directory == null) {
+          await respondToFileOffer(
+            requestId: offer.requestId,
+            destinationPath: '',
+            accepted: false,
+          );
+          return;
+        }
+        destinationPath = await _availableReceivePath(
+          directory,
+          offer.fileName,
+        );
+      }
+    } else if (defaultTargetPlatform == TargetPlatform.android) {
+      final root =
+          await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+      final directory = Directory(path_util.join(root.path, 'portS'));
+      await directory.create(recursive: true);
+      destinationPath = await _availableReceivePath(directory, offer.fileName);
+      if (!automatic && defaultTargetPlatform == TargetPlatform.android) {
+        temporaryAndroidPath = destinationPath;
+      }
+    } else {
+      final directory = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Dosyanın kaydedileceği klasörü seç',
+      );
+      if (directory != null) {
+        destinationPath = await _availableReceivePath(
+          Directory(directory),
+          offer.fileName,
+        );
+      }
+    }
+    if (destinationPath.isEmpty) {
+      await respondToFileOffer(
+        requestId: offer.requestId,
+        destinationPath: '',
+        accepted: false,
+      );
+      return;
+    }
+
+    await respondToFileOffer(
+      requestId: offer.requestId,
+      destinationPath: destinationPath,
+      accepted: true,
+    );
+    if (androidTreeUri != null) {
+      try {
+        final savedName = await _androidFilesChannel.invokeMethod<String>(
+          'copyFileToDirectory',
+          {
+            'treeUri': androidTreeUri,
+            'sourcePath': destinationPath,
+            'fileName': offer.fileName,
+          },
+        );
+        await File(destinationPath).delete();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Dosya telefonda kaydedildi: ${savedName ?? offer.fileName}',
+            ),
+          ),
+        );
+        return;
+      } catch (error) {
+        try {
+          await File(destinationPath).delete();
+        } catch (_) {
+          // The transfer error is the useful failure to report.
+        }
+        throw Exception('Android dosya klasörüne yazılamadı: $error');
+      }
+    }
+    if (!mounted) return;
+    if (!automatic && temporaryAndroidPath.isNotEmpty) {
+      final temporaryFile = File(temporaryAndroidPath);
+      final fileSize = await temporaryFile.length();
+      if (fileSize <= 64 * 1024 * 1024) {
+        final bytes = await temporaryFile.readAsBytes();
+        final exportedPath = await FilePicker.platform.saveFile(
+          fileName: offer.fileName,
+          bytes: bytes,
+        );
+        if (exportedPath != null && exportedPath.isNotEmpty) {
+          await temporaryFile.delete();
+          if (!mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Dosya kaydedildi: $exportedPath')),
+          );
+          return;
         }
       }
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            shouldAccept
-                ? 'Dosya alındı: $destinationPath'
-                : 'Dosya teklifi reddedildi.',
-          ),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Dosya alınamadı: $error')));
     }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          automatic
+              ? 'Dosya otomatik olarak alındı: $destinationPath'
+              : 'Dosya alındı: $destinationPath',
+        ),
+      ),
+    );
+  }
+
+  Future<Directory?> _loadOrChooseReceiveDirectory() async {
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final settingFile = File(
+        path_util.join(supportDirectory.path, 'receive-directory'),
+      );
+      if (await settingFile.exists()) {
+        final storedPath = (await settingFile.readAsString()).trim();
+        if (storedPath.isNotEmpty) {
+          final storedDirectory = Directory(storedPath);
+          if (await storedDirectory.exists()) return storedDirectory;
+        }
+      }
+
+      final selectedPath = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Gelen dosyaların kaydedileceği klasörü seç',
+      );
+      if (selectedPath == null || selectedPath.isEmpty) return null;
+      final selectedDirectory = Directory(selectedPath);
+      await selectedDirectory.create(recursive: true);
+      await supportDirectory.create(recursive: true);
+      await settingFile.writeAsString(selectedDirectory.path, flush: true);
+      return selectedDirectory;
+    } catch (error) {
+      debugPrint('Gelen dosya klasörü seçilemedi: $error');
+      return null;
+    }
+  }
+
+  Future<String?> _loadOrChooseAndroidReceiveDirectory() async {
+    try {
+      final supportDirectory = await getApplicationSupportDirectory();
+      final settingFile = File(
+        path_util.join(supportDirectory.path, 'receive-directory'),
+      );
+      if (await settingFile.exists()) {
+        final storedUri = (await settingFile.readAsString()).trim();
+        if (storedUri.startsWith('content://')) return storedUri;
+      }
+
+      final selectedUri = await _androidFilesChannel.invokeMethod<String>(
+        'chooseReceiveDirectory',
+      );
+      if (selectedUri == null || selectedUri.isEmpty) return null;
+      await supportDirectory.create(recursive: true);
+      await settingFile.writeAsString(selectedUri, flush: true);
+      return selectedUri;
+    } catch (error) {
+      debugPrint('Android gelen dosya klasörü seçilemedi: $error');
+      return null;
+    }
+  }
+
+  Future<String> _availableReceivePath(
+    Directory directory,
+    String fileName,
+  ) async {
+    final extension = path_util.extension(fileName);
+    final stem = path_util.basenameWithoutExtension(fileName);
+    var candidate = path_util.join(directory.path, fileName);
+    for (var index = 1; await File(candidate).exists(); index++) {
+      candidate = path_util.join(directory.path, '$stem ($index)$extension');
+    }
+    return candidate;
   }
 
   Future<void> _sendFile() async {
     final device = selectedDevice;
     if (device == null || !pairedDeviceIds.contains(device.deviceId)) return;
-    await _startAndroidKeepAlive();
     final result = await FilePicker.platform.pickFiles(
       allowMultiple: false,
       withData: false,
@@ -789,9 +1004,18 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
   Future<void> _startAndroidKeepAlive() async {
     if (defaultTargetPlatform != TargetPlatform.android) return;
     try {
-      await const MethodChannel('uqzela/keepalive').invokeMethod<void>('start');
+      await const MethodChannel('ports/keepalive').invokeMethod<void>('start');
     } catch (error) {
       debugPrint('Android bağlantı koruması başlatılamadı: $error');
+    }
+  }
+
+  Future<void> _stopAndroidKeepAlive() async {
+    if (defaultTargetPlatform != TargetPlatform.android) return;
+    try {
+      await const MethodChannel('ports/keepalive').invokeMethod<void>('stop');
+    } catch (error) {
+      debugPrint('Android bağlantı koruması durdurulamadı: $error');
     }
   }
 
@@ -1120,6 +1344,7 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
                   const SizedBox(height: 26),
                   _TransferProgressSection(
                     transfers: transferProgressById.values.toList(),
+                    onCancel: _cancelTransfer,
                   ),
                 ],
               ],
@@ -1142,9 +1367,13 @@ String _formatReadableBytes(BigInt bytes) {
 }
 
 class _TransferProgressSection extends StatelessWidget {
-  const _TransferProgressSection({required this.transfers});
+  const _TransferProgressSection({
+    required this.transfers,
+    required this.onCancel,
+  });
 
   final List<TransferProgress> transfers;
+  final Future<void> Function(TransferProgress transfer) onCancel;
 
   @override
   Widget build(BuildContext context) {
@@ -1171,7 +1400,10 @@ class _TransferProgressSection extends StatelessWidget {
         ...visible.map(
           (transfer) => Padding(
             padding: const EdgeInsets.only(bottom: 10),
-            child: _TransferProgressCard(transfer: transfer),
+            child: _TransferProgressCard(
+              transfer: transfer,
+              onCancel: onCancel,
+            ),
           ),
         ),
       ],
@@ -1180,23 +1412,27 @@ class _TransferProgressSection extends StatelessWidget {
 }
 
 class _TransferProgressCard extends StatelessWidget {
-  const _TransferProgressCard({required this.transfer});
+  const _TransferProgressCard({required this.transfer, required this.onCancel});
 
   final TransferProgress transfer;
+  final Future<void> Function(TransferProgress transfer) onCancel;
 
   bool get isSending => transfer.direction == 'sent';
   bool get isActive => transfer.state == 'active';
   bool get isFailed => transfer.state == 'failed';
   bool get isCompleted => transfer.state == 'completed';
+  bool get isCancelled => transfer.state == 'cancelled';
 
   Color get accent {
     if (isFailed) return const Color(0xFFFF647C);
+    if (isCancelled) return const Color(0xFFFFB454);
     if (isCompleted) return const Color(0xFF45D6A0);
     return isSending ? const Color(0xFF55D9F5) : const Color(0xFF8B7CFF);
   }
 
   String get status {
     if (isFailed) return 'Aktarım başarısız';
+    if (isCancelled) return 'İptal edildi';
     if (isCompleted) return 'Tamamlandı';
     return isSending ? 'Gönderiliyor...' : 'Alınıyor...';
   }
@@ -1299,6 +1535,20 @@ class _TransferProgressCard extends StatelessWidget {
                       const SizedBox(width: 6),
                     ],
                     Text(status, style: TextStyle(color: accent, fontSize: 12)),
+                    if (isActive) ...[
+                      const SizedBox(width: 8),
+                      IconButton(
+                        onPressed: () => onCancel(transfer),
+                        icon: const Icon(Icons.stop_circle_outlined),
+                        tooltip: 'Aktarımı iptal et',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(
+                          minWidth: 30,
+                          minHeight: 30,
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ],

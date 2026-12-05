@@ -12,19 +12,21 @@ portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantı
 - İki tarafta karşılaştırılabilen güvenlik kodu
 - Eşleşmiş cihaz üzerinden dosya seçip gönderme
 - Gelen dosya teklifini kabul etme veya reddetme
+- Eşleşmiş cihazlardan gelen dosyaları ilk seçimden sonra yeniden onay istemeden seçilen klasöre kaydetme
+- Aktarım ilerlemesi ve iptal kontrolü için prototip altyapısı
 - Dosyaları şifreli parçalara bölerek aktarma
-- Gönderilen ve alınan dosyalar için gerçek aktarım ilerleme çubuğu
+- Gönderilen ve alınan dosyalar için aktarım ilerleme çubuğu
 - Android'de dosya seçici açılırken bağlantıyı koruyan foreground servis
 - Koyu temalı, responsive Flutter arayüzü
 - Yenileme, bağlantı ve eşleştirme durumları için animasyonlar
 
-Dosya aktarımı teklif, kabul/reddetme ve şifreli parça aktarımı akışını destekler. Aktarım sırasında iki tarafta da gönderilen/alınan miktar ve yüzde gösterilir. Aktarımı iptal etme ve kalıcı aktarım geçmişi henüz eklenmemiştir.
+Dosya aktarımı, ilk eşleşmede kullanıcı onayı ve sonrasında eşleşmiş cihazlardan otomatik kabul ile şifreli parça aktarımını destekler. Eşleşmiş cihazdan ilk dosya geldiğinde kayıt klasörü bir kez seçilir ve sonraki dosyalar aynı klasöre kaydedilir. Aktarım iptali ve iki cihazdaki ilerleme senkronizasyonu prototip aşamasındadır ve bilinen sorunlar içerir. Ayrıntılar için [bug-err.md](./bug-err.md) dosyasına bakın. Kalıcı aktarım geçmişi henüz eklenmemiştir.
 
 ## Güvenlik durumu
 
 Eşleştirme sırasında Noise XX kullanılarak şifreli bir oturum kurulmaya çalışılır. Kullanıcılar, bağlantıyı kabul etmeden önce iki cihazda gösterilen güvenlik kodunu karşılaştırmalıdır.
 
-Bu sürümde kalıcı cihaz kimliği bulunur ancak güvenilir cihaz listesi bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
+Bu sürümde kalıcı rastgele cihaz kimliği bulunur ancak güvenilir cihaz listesi ve kalıcı Noise static key doğrulaması bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulama; dosya adı/path traversal, dosya boyutu, parça sırası, private ağ bağlantısı ve Android klasör izinleri için kontroller içerir. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
 
 Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bakın.
 
@@ -42,7 +44,7 @@ Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bak
 4. Karşı cihaz isteği kabul eder veya reddeder.
 5. Kabul öncesinde iki cihazdaki güvenlik kodu karşılaştırılır.
 6. Kabul edilirse şifreli eşleştirme oturumu tamamlanır.
-7. Eşleşme sonrasında dosya gönderme veya gelen dosyayı kaydetme seçilir; aktarım ilerlemesi iki tarafta da gösterilir.
+7. Eşleşme sonrasında dosya gönderme veya gelen dosyayı kaydetme seçilir; aktarım ilerlemesi iki tarafta gösterilmeye çalışılır.
 
 İletişim için sabit TCP portu `39871` kullanılır. Okul, şirket veya misafir ağları cihazlar arası bağlantıyı ya da mDNS trafiğini engelleyebilir.
 

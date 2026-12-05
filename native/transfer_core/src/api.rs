@@ -1,7 +1,7 @@
-use std::collections::BTreeMap;
-use std::fs::File;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,10 @@ const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 // File chunks are JSON-encoded before encryption, so the byte array expands
 // substantially. Keep the plaintext comfortably below MAX_FRAME_SIZE.
 const FILE_CHUNK_SIZE: usize = 1024;
+const FILE_PROGRESS_INTERVAL: u64 = 1024 * 1024;
 const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_PENDING_PAIRINGS: usize = 32;
+const MAX_PENDING_FILE_OFFERS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredDevice {
@@ -117,6 +120,13 @@ struct FileResultWire {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+struct FileProgressWire {
+    kind: String,
+    request_id: String,
+    transferred_bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 struct SessionControlWire {
     kind: String,
 }
@@ -125,6 +135,7 @@ struct PendingPairing {
     stream: TcpStream,
     handshake: HandshakeState,
     device_id: String,
+    created_at: Instant,
 }
 
 struct SecureSession {
@@ -137,6 +148,7 @@ struct SecureSession {
 struct PendingFileOffer {
     device_id: String,
     offer: IncomingFileOffer,
+    created_at: Instant,
 }
 
 struct LocalService {
@@ -151,6 +163,8 @@ struct LocalService {
 
 static LOCAL_SERVICE: OnceLock<Mutex<Option<LocalService>>> = OnceLock::new();
 static TRANSFER_PROGRESS: OnceLock<Mutex<BTreeMap<String, TransferProgress>>> = OnceLock::new();
+static CANCELLED_TRANSFERS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+static TRANSFER_STREAMS: OnceLock<Mutex<BTreeMap<String, TcpStream>>> = OnceLock::new();
 
 fn local_service_slot() -> &'static Mutex<Option<LocalService>> {
     LOCAL_SERVICE.get_or_init(|| Mutex::new(None))
@@ -158,6 +172,60 @@ fn local_service_slot() -> &'static Mutex<Option<LocalService>> {
 
 fn transfer_progress_slot() -> &'static Mutex<BTreeMap<String, TransferProgress>> {
     TRANSFER_PROGRESS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn cancelled_transfers_slot() -> &'static Mutex<BTreeSet<String>> {
+    CANCELLED_TRANSFERS.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn transfer_streams_slot() -> &'static Mutex<BTreeMap<String, TcpStream>> {
+    TRANSFER_STREAMS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn is_transfer_cancelled(transfer_id: &str) -> bool {
+    cancelled_transfers_slot()
+        .lock()
+        .map(|cancelled| cancelled.contains(transfer_id))
+        .unwrap_or(false)
+}
+
+fn clear_transfer_cancellation(transfer_id: &str) {
+    if let Ok(mut cancelled) = cancelled_transfers_slot().lock() {
+        cancelled.remove(transfer_id);
+    }
+}
+
+/// Requests cancellation of an active transfer on this device.
+pub fn cancel_transfer(transfer_id: String) -> Result<(), String> {
+    if transfer_id.is_empty() || transfer_id.len() > 128 {
+        return Err("Geçersiz aktarım kimliği".to_owned());
+    }
+    cancelled_transfers_slot()
+        .lock()
+        .map_err(|_| "Aktarım iptal kilidi kullanılamıyor".to_owned())?
+        .insert(transfer_id.clone());
+    set_transfer_state(&transfer_id, "cancelled");
+    if let Ok(mut streams) = transfer_streams_slot().lock() {
+        if let Some(stream) = streams.remove(&transfer_id) {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+    Ok(())
+}
+
+fn register_transfer_stream(transfer_id: &str, stream: &TcpStream) -> Result<(), String> {
+    let cloned = stream.try_clone().map_err(|error| error.to_string())?;
+    transfer_streams_slot()
+        .lock()
+        .map_err(|_| "Aktarım bağlantısı kilitlenemiyor".to_owned())?
+        .insert(transfer_id.to_owned(), cloned);
+    Ok(())
+}
+
+fn remove_transfer_stream(transfer_id: &str) {
+    if let Ok(mut streams) = transfer_streams_slot().lock() {
+        streams.remove(transfer_id);
+    }
 }
 
 fn start_transfer_progress(
@@ -222,6 +290,9 @@ pub fn start_local_service(
     device_id: String,
     platform: String,
 ) -> Result<u16, String> {
+    validate_device_id(&device_id)?;
+    validate_device_name(&instance_name)?;
+    validate_device_name(&platform)?;
     // Release an older listener first. This matters during Flutter hot restart,
     // where the Rust process can survive while Dart starts main() again.
     {
@@ -310,6 +381,8 @@ pub fn send_pairing_request(
     device_id: String,
     device_name: String,
 ) -> Result<String, String> {
+    validate_device_id(&device_id)?;
+    validate_device_name(&device_name)?;
     let endpoint = if address.contains(':') {
         format!("[{address}]:{port}")
     } else {
@@ -472,6 +545,17 @@ pub fn respond_to_pairing_request(request_id: String, accepted: bool) -> Result<
 
 /// Removes an accepted session and any pending file offers for a device.
 pub fn forget_device(device_id: String) -> Result<(), String> {
+    let active_transfers: Vec<String> = transfer_progress_slot()
+        .lock()
+        .map_err(|_| "Aktarım ilerlemesi okunamıyor".to_owned())?
+        .values()
+        .filter(|transfer| transfer.device_id == device_id && transfer.state == "active")
+        .map(|transfer| transfer.transfer_id.clone())
+        .collect();
+    for transfer_id in active_transfers {
+        let _ = cancel_transfer(transfer_id);
+    }
+
     let mut slot = local_service_slot()
         .lock()
         .map_err(|_| "Yerel servis kilidi kullanılamıyor".to_owned())?;
@@ -496,12 +580,15 @@ pub fn forget_device(device_id: String) -> Result<(), String> {
 
 /// Sends one file over an already accepted encrypted session.
 pub fn send_file(device_id: String, path: String) -> Result<(), String> {
+    validate_device_id(&device_id)?;
     let file_path = Path::new(&path);
-    let file_name = file_path
+    let source_file_name = file_path
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "Dosya adı okunamadı".to_owned())?
         .to_owned();
+    validate_file_name(&source_file_name)?;
+    let file_name = transfer_file_name(&source_file_name);
     let metadata = std::fs::metadata(file_path).map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err("Seçilen yol bir dosya değil".to_owned());
@@ -530,6 +617,7 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
 
     let request_id = unique_id();
+    clear_transfer_cancellation(&request_id);
     start_transfer_progress(
         &request_id,
         &device_id,
@@ -537,6 +625,7 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
         metadata.len(),
         "sent",
     );
+    register_transfer_stream(&request_id, &session.stream)?;
     let offer = FileOfferWire {
         kind: "file_offer".to_owned(),
         request_id: request_id.clone(),
@@ -557,6 +646,17 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
         let mut offset = 0_u64;
         let mut chunk = vec![0_u8; FILE_CHUNK_SIZE];
         loop {
+            if is_transfer_cancelled(&request_id) {
+                let _ = write_encrypted(
+                    session,
+                    &FileResultWire {
+                        kind: "file_cancelled".to_owned(),
+                        ok: false,
+                        reason: "Aktarım kullanıcı tarafından iptal edildi".to_owned(),
+                    },
+                );
+                return Err("Aktarım iptal edildi".to_owned());
+            }
             let count = file.read(&mut chunk).map_err(|error| error.to_string())?;
             if count == 0 {
                 break;
@@ -572,6 +672,16 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
             )?;
             offset += count as u64;
             update_transfer_progress(&request_id, offset, "active");
+            if offset % FILE_PROGRESS_INTERVAL == 0 {
+                let progress = read_file_progress(session, &request_id)?;
+                if progress.kind != "file_progress"
+                    || progress.request_id != request_id
+                    || progress.transferred_bytes != offset
+                {
+                    return Err("Aktarım ilerlemesi doğrulanamadı".to_owned());
+                }
+                update_transfer_progress(&request_id, progress.transferred_bytes, "active");
+            }
         }
         write_encrypted(
             session,
@@ -595,15 +705,26 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
     let restore_result = session.stream.set_nonblocking(true);
     match (transfer_result, restore_result) {
         (Ok(()), Ok(())) => {
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             update_transfer_progress(&request_id, metadata.len(), "completed");
             Ok(())
         }
         (Err(error), _) => {
-            set_transfer_state(&request_id, "failed");
+            let state = if is_transfer_cancelled(&request_id) || error == "Aktarım iptal edildi" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            set_transfer_state(&request_id, state);
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             Err(error)
         }
         (Ok(()), Err(error)) => {
             set_transfer_state(&request_id, "failed");
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             Err(error.to_string())
         }
     }
@@ -617,6 +738,9 @@ pub fn poll_file_offers() -> Result<Vec<IncomingFileOffer>, String> {
     let service = slot
         .as_mut()
         .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
+    service.pending_file_offers.retain(|_, offer| {
+        offer.created_at.elapsed() <= PAIRING_TIMEOUT
+    });
     let mut offers = Vec::new();
     let mut forgotten_sessions = Vec::new();
     let mut closed_sessions = Vec::new();
@@ -646,7 +770,7 @@ pub fn poll_file_offers() -> Result<Vec<IncomingFileOffer>, String> {
             .map_err(|error| format!("Geçersiz dosya teklifi: {error}"))?;
         if offer.kind != "file_offer"
             || offer.request_id.len() > 128
-            || offer.file_name.len() > 255
+            || validate_file_name(&offer.file_name).is_err()
             || offer.file_size > MAX_FILE_SIZE
         {
             continue;
@@ -657,11 +781,17 @@ pub fn poll_file_offers() -> Result<Vec<IncomingFileOffer>, String> {
             file_name: offer.file_name,
             file_size: offer.file_size,
         };
+        if service.pending_file_offers.len() >= MAX_PENDING_FILE_OFFERS
+            || service.pending_file_offers.contains_key(&offer.request_id)
+        {
+            continue;
+        }
         service.pending_file_offers.insert(
             offer.request_id,
             PendingFileOffer {
                 device_id: session.device_id.clone(),
                 offer: incoming.clone(),
+                created_at: Instant::now(),
             },
         );
         offers.push(incoming);
@@ -730,7 +860,11 @@ pub fn respond_to_file_offer(
         .map_err(|error| error.to_string())?;
     let mut output = None;
     if accepted {
-        match File::create(&destination_path) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&destination_path)
+        {
             Ok(file) => output = Some(file),
             Err(error) => {
                 let reason = format!("Dosya hedefi açılamadı: {error}");
@@ -768,6 +902,7 @@ pub fn respond_to_file_offer(
     }
 
     let mut output = output.ok_or_else(|| "Dosya hedefi hazırlanamadı".to_owned())?;
+    clear_transfer_cancellation(&request_id);
     start_transfer_progress(
         &request_id,
         &pending.device_id,
@@ -775,9 +910,21 @@ pub fn respond_to_file_offer(
         pending.offer.file_size,
         "received",
     );
+    register_transfer_stream(&request_id, &session.stream)?;
     let transfer_result = (|| -> Result<(), String> {
         let mut expected_offset = 0_u64;
         loop {
+            if is_transfer_cancelled(&request_id) {
+                let _ = write_encrypted(
+                    session,
+                    &FileResultWire {
+                        kind: "file_cancelled".to_owned(),
+                        ok: false,
+                        reason: "Aktarım kullanıcı tarafından iptal edildi".to_owned(),
+                    },
+                );
+                return Err("Aktarım iptal edildi".to_owned());
+            }
             let encrypted: Vec<u8> = read_frame(&mut session.stream)?;
             let payload = read_encrypted_payload(session, &encrypted)?;
             if let Ok(chunk) = serde_json::from_slice::<FileChunkWire>(&payload) {
@@ -795,10 +942,27 @@ pub fn respond_to_file_offer(
                     .write_all(&chunk.data)
                     .map_err(|error| error.to_string())?;
                 update_transfer_progress(&request_id, expected_offset, "active");
+                if expected_offset % FILE_PROGRESS_INTERVAL == 0 {
+                    write_encrypted(
+                        session,
+                        &FileProgressWire {
+                            kind: "file_progress".to_owned(),
+                            request_id: request_id.clone(),
+                            transferred_bytes: expected_offset,
+                        },
+                    )?;
+                }
                 continue;
             }
             let complete: FileResultWire = serde_json::from_slice(&payload)
                 .map_err(|error| format!("Geçersiz dosya sonlandırma mesajı: {error}"))?;
+            if complete.kind == "file_cancelled" {
+                return Err(if complete.reason.is_empty() {
+                    "Aktarım iptal edildi".to_owned()
+                } else {
+                    complete.reason
+                });
+            }
             if complete.kind != "file_complete"
                 || !complete.ok
                 || expected_offset != pending.offer.file_size
@@ -820,15 +984,30 @@ pub fn respond_to_file_offer(
     let restore_result = session.stream.set_nonblocking(true);
     match (transfer_result, restore_result) {
         (Ok(()), Ok(())) => {
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             update_transfer_progress(&request_id, pending.offer.file_size, "completed");
             Ok(())
         }
         (Err(error), _) => {
-            set_transfer_state(&request_id, "failed");
+            drop(output);
+            let _ = std::fs::remove_file(&destination_path);
+            let state = if is_transfer_cancelled(&request_id) || error == "Aktarım iptal edildi" {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            set_transfer_state(&request_id, state);
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             Err(error)
         }
         (Ok(()), Err(error)) => {
+            drop(output);
+            let _ = std::fs::remove_file(&destination_path);
             set_transfer_state(&request_id, "failed");
+            remove_transfer_stream(&request_id);
+            clear_transfer_cancellation(&request_id);
             Err(error.to_string())
         }
     }
@@ -842,6 +1021,9 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
     let Some(service) = slot.as_mut() else {
         return Ok(Vec::new());
     };
+    service
+        .pending
+        .retain(|_, pending| pending.created_at.elapsed() <= PAIRING_TIMEOUT);
 
     let mut requests = Vec::new();
     loop {
@@ -850,6 +1032,9 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(error) => return Err(error.to_string()),
         };
+        if !is_allowed_local_peer(peer.ip()) {
+            continue;
+        }
         stream
             .set_read_timeout(Some(Duration::from_millis(500)))
             .map_err(|error| error.to_string())?;
@@ -859,8 +1044,12 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
         };
         if request.kind != "pairing_request"
             || request.protocol_version != crate::PROTOCOL_VERSION
-            || request.device_id.len() > 128
-            || request.device_name.len() > 128
+            || validate_device_id(&request.device_id).is_err()
+            || validate_device_name(&request.device_name).is_err()
+            || request.handshake_message.len() > 1024
+            || request.request_id.len() > 128
+            || service.pending.len() >= MAX_PENDING_PAIRINGS
+            || service.pending.contains_key(&request.request_id)
         {
             continue;
         }
@@ -902,6 +1091,7 @@ pub fn poll_pairing_requests() -> Result<Vec<IncomingPairingRequest>, String> {
                 stream,
                 handshake,
                 device_id: request.device_id.clone(),
+                created_at: Instant::now(),
             },
         );
         requests.push(IncomingPairingRequest {
@@ -941,6 +1131,31 @@ fn read_encrypted<T: for<'de> Deserialize<'de>>(session: &mut SecureSession) -> 
     let encrypted: Vec<u8> = read_frame(&mut session.stream)?;
     let payload = read_encrypted_payload(session, &encrypted)?;
     serde_json::from_slice(&payload).map_err(|error| error.to_string())
+}
+
+fn read_file_progress(
+    session: &mut SecureSession,
+    request_id: &str,
+) -> Result<FileProgressWire, String> {
+    let encrypted: Vec<u8> = read_frame(&mut session.stream)?;
+    let payload = read_encrypted_payload(session, &encrypted)?;
+    let message: serde_json::Value = serde_json::from_slice(&payload)
+        .map_err(|error| format!("Geçersiz aktarım ilerlemesi: {error}"))?;
+    if message.get("kind").and_then(serde_json::Value::as_str) == Some("file_cancelled") {
+        let cancelled: FileResultWire = serde_json::from_value(message)
+            .map_err(|error| format!("Geçersiz iptal mesajı: {error}"))?;
+        return Err(if cancelled.reason.is_empty() {
+            "Aktarım iptal edildi".to_owned()
+        } else {
+            cancelled.reason
+        });
+    }
+    let progress: FileProgressWire = serde_json::from_value(message)
+        .map_err(|error| format!("Geçersiz aktarım ilerlemesi: {error}"))?;
+    if progress.request_id != request_id {
+        return Err("Aktarım ilerlemesi farklı bir dosyaya ait".to_owned());
+    }
+    Ok(progress)
 }
 
 fn read_encrypted_payload(
@@ -999,6 +1214,58 @@ fn write_bytes(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
         .write_all(&(payload.len() as u32).to_be_bytes())
         .and_then(|_| stream.write_all(payload))
         .map_err(|error| error.to_string())
+}
+
+fn validate_device_id(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 128 {
+        return Err("Geçersiz cihaz kimliği".to_owned());
+    }
+    if !value
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))
+    {
+        return Err("Geçersiz cihaz kimliği".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_device_name(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 128 || value.chars().any(char::is_control) {
+        return Err("Geçersiz cihaz adı".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_file_name(value: &str) -> Result<(), String> {
+    if value.is_empty() || value.len() > 255 || value == "." || value == ".." {
+        return Err("Geçersiz dosya adı".to_owned());
+    }
+    if value.contains('/') || value.contains('\\') || value.chars().any(char::is_control) {
+        return Err("Dosya yolu içeren dosya adı reddedildi".to_owned());
+    }
+    Ok(())
+}
+
+fn transfer_file_name(source_file_name: &str) -> String {
+    let normalized = source_file_name
+        .strip_prefix("ports-share-")
+        .unwrap_or(source_file_name);
+    if normalized.starts_with("portS-") {
+        normalized.to_owned()
+    } else {
+        format!("portS-{normalized}")
+    }
+}
+
+fn is_allowed_local_peer(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_loopback()
+                || address.is_private()
+                || address.is_link_local()
+        }
+        IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
+    }
 }
 
 fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T, String> {
@@ -1111,4 +1378,35 @@ fn is_private_ipv4(address: &Ipv4Addr) -> u8 {
             || (first == 172 && (16..=31).contains(&second))
             || (first == 192 && second == 168),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    use super::{is_allowed_local_peer, validate_device_id, validate_file_name};
+
+    #[test]
+    fn accepts_bounded_identifiers_and_file_names() {
+        assert!(validate_device_id("phone-01").is_ok());
+        assert!(validate_file_name("photo.jpg").is_ok());
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_unsafe_identifiers() {
+        assert!(validate_file_name("../secret.txt").is_err());
+        assert!(validate_file_name("folder\\secret.txt").is_err());
+        assert!(validate_file_name("\nsecret.txt").is_err());
+        assert!(validate_device_id("device id").is_err());
+    }
+
+    #[test]
+    fn accepts_only_local_network_peers() {
+        assert!(is_allowed_local_peer(IpAddr::V4(Ipv4Addr::new(
+            192, 168, 1, 10,
+        ))));
+        assert!(is_allowed_local_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_allowed_local_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(!is_allowed_local_peer(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+    }
 }

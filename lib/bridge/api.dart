@@ -7,9 +7,13 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These functions are ignored because they are not marked as `pub`: `is_private_ipv4`, `local_service_slot`, `read_encrypted_payload`, `read_encrypted`, `read_frame`, `security_code`, `set_transfer_state`, `start_transfer_progress`, `transfer_progress_slot`, `try_read_frame`, `unique_id`, `update_transfer_progress`, `write_bytes`, `write_encrypted`, `write_frame`
+// These functions are ignored because they are not marked as `pub`: `cancelled_transfers_slot`, `clear_transfer_cancellation`, `is_allowed_local_peer`, `is_private_ipv4`, `is_transfer_cancelled`, `local_service_slot`, `read_encrypted_payload`, `read_encrypted`, `read_frame`, `security_code`, `set_transfer_state`, `start_transfer_progress`, `transfer_progress_slot`, `try_read_frame`, `unique_id`, `update_transfer_progress`, `validate_device_id`, `validate_device_name`, `validate_file_name`, `write_bytes`, `write_encrypted`, `write_frame`
 // These types are ignored because they are neither used by any `pub` functions nor (for structs and enums) marked `#[frb(unignore)]`: `FileChunkWire`, `FileDecisionWire`, `FileOfferWire`, `FileResultWire`, `LocalService`, `PairingDecisionWire`, `PairingHandshakeWire`, `PairingRequestWire`, `PendingFileOffer`, `PendingPairing`, `SecureSession`, `SessionControlWire`
 // These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `clone`, `clone`, `clone`, `clone`, `clone`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`
+
+/// Requests cancellation of an active transfer on this device.
+Future<void> cancelTransfer({required String transferId}) =>
+    RustLib.instance.api.crateApiCancelTransfer(transferId: transferId);
 
 /// Returns active and recently completed file transfers.
 Future<List<TransferProgress>> pollTransferProgress() =>
