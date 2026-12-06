@@ -104,13 +104,13 @@ flutter build linux --debug
 Linux uygulaması şu klasöre oluşturulur:
 
 ```text
-build/linux/x64/debug/bundle/transfer_app
+build/linux/x64/debug/bundle/ports
 ```
 
 Uygulamayı çalıştırmak için:
 
 ```bash
-build/linux/x64/debug/bundle/transfer_app
+build/linux/x64/debug/bundle/ports
 ```
 
 Linux derlemesi için `cmake` ve `ninja` araçlarının kurulu olması gerekir.

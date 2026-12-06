@@ -304,8 +304,9 @@ pub fn start_local_service(
         }
     }
 
-    // A stable port makes desktop firewall configuration predictable. The
-    // listener still binds to all local interfaces, not to the public internet.
+    // A stable port makes desktop firewall configuration predictable. Because
+    // the listener uses the wildcard IPv4 address for multi-interface LAN
+    // support, every accepted peer is checked before any frame is read.
     let listener = TcpListener::bind(("0.0.0.0", crate::PAIRING_PORT)).map_err(|error| {
         format!(
             "Yerel servis portu açılamadı ({}): {error}",
@@ -617,13 +618,7 @@ pub fn send_file(device_id: String, path: String) -> Result<(), String> {
 
     let request_id = unique_id();
     clear_transfer_cancellation(&request_id);
-    start_transfer_progress(
-        &request_id,
-        &device_id,
-        &file_name,
-        metadata.len(),
-        "sent",
-    );
+    start_transfer_progress(&request_id, &device_id, &file_name, metadata.len(), "sent");
     register_transfer_stream(&request_id, &session.stream)?;
     let offer = FileOfferWire {
         kind: "file_offer".to_owned(),
@@ -737,9 +732,9 @@ pub fn poll_file_offers() -> Result<Vec<IncomingFileOffer>, String> {
     let service = slot
         .as_mut()
         .ok_or_else(|| "Yerel servis çalışmıyor".to_owned())?;
-    service.pending_file_offers.retain(|_, offer| {
-        offer.created_at.elapsed() <= PAIRING_TIMEOUT
-    });
+    service
+        .pending_file_offers
+        .retain(|_, offer| offer.created_at.elapsed() <= PAIRING_TIMEOUT);
     let mut offers = Vec::new();
     let mut forgotten_sessions = Vec::new();
     let mut closed_sessions = Vec::new();
@@ -859,11 +854,7 @@ pub fn respond_to_file_offer(
         .map_err(|error| error.to_string())?;
     let mut output = None;
     if accepted {
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination_path)
-        {
+        match create_new_output(&destination_path) {
             Ok(file) => output = Some(file),
             Err(error) => {
                 let reason = format!("Dosya hedefi açılamadı: {error}");
@@ -1245,6 +1236,14 @@ fn validate_file_name(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn create_new_output(destination_path: &str) -> Result<File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination_path)
+        .map_err(|error| error.to_string())
+}
+
 fn transfer_file_name(source_file_name: &str) -> String {
     let normalized = source_file_name
         .strip_prefix("ports-share-")
@@ -1259,9 +1258,7 @@ fn transfer_file_name(source_file_name: &str) -> String {
 fn is_allowed_local_peer(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(address) => {
-            address.is_loopback()
-                || address.is_private()
-                || address.is_link_local()
+            address.is_loopback() || address.is_private() || address.is_link_local()
         }
         IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
     }
@@ -1383,7 +1380,9 @@ fn is_private_ipv4(address: &Ipv4Addr) -> u8 {
 mod tests {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    use super::{is_allowed_local_peer, validate_device_id, validate_file_name};
+    use super::{
+        create_new_output, is_allowed_local_peer, unique_id, validate_device_id, validate_file_name,
+    };
 
     #[test]
     fn accepts_bounded_identifiers_and_file_names() {
@@ -1400,12 +1399,35 @@ mod tests {
     }
 
     #[test]
+    fn does_not_overwrite_existing_output() {
+        let path = std::env::temp_dir().join(format!("ports-existing-{}", unique_id()));
+        std::fs::write(&path, b"original").expect("test file should be created");
+
+        let result = create_new_output(path.to_str().expect("temporary path should be valid"));
+
+        assert!(result.is_err());
+        assert_eq!(
+            std::fs::read(&path).expect("test file should remain"),
+            b"original"
+        );
+        std::fs::remove_file(path).expect("test file should be removed");
+    }
+
+    #[test]
     fn accepts_only_local_network_peers() {
         assert!(is_allowed_local_peer(IpAddr::V4(Ipv4Addr::new(
             192, 168, 1, 10,
         ))));
         assert!(is_allowed_local_peer(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(is_allowed_local_peer(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(!is_allowed_local_peer(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(is_allowed_local_peer(IpAddr::V6(Ipv6Addr::new(
+            0xfd00, 0, 0, 0, 0, 0, 0, 1,
+        ))));
+        assert!(!is_allowed_local_peer(IpAddr::V4(Ipv4Addr::new(
+            8, 8, 8, 8
+        ))));
+        assert!(!is_allowed_local_peer(IpAddr::V6(Ipv6Addr::new(
+            0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888,
+        ))));
     }
 }
