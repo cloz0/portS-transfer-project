@@ -82,7 +82,7 @@ jobs:
         run: |
           mkdir -p AppDir/usr/share/applications
           mkdir -p AppDir/usr/share/icons/hicolor/512x512/apps
-          cp -a build/linux/x64/release/bundle AppDir/usr/ports
+          cp -a build/linux/x64/release/bundle/. AppDir/usr/bin/
           convert assets/branding/portS-logo.png -resize 512x512! \
             AppDir/usr/share/icons/hicolor/512x512/apps/ports.png
           cat > AppDir/usr/share/applications/ports.desktop <<'EOF'
