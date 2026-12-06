@@ -368,7 +368,9 @@ class _DeviceDiscoveryPageState extends State<DeviceDiscoveryPage>
     pairingPollTimer?.cancel();
     filePollTimer?.cancel();
     transferProgressTimer?.cancel();
-    unawaited(stopLocalService());
+    if (widget.rustProtocolVersion != null) {
+      unawaited(stopLocalService());
+    }
     unawaited(_stopAndroidKeepAlive());
     connectionAnimationController.dispose();
     super.dispose();

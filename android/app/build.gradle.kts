@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "dev.transferproject.transfer_app"
+    namespace = "com.cloz0.ports"
     // file_picker Android plugin requires API 36 or newer at compile time.
     compileSdk = 36
     ndkVersion = flutter.ndkVersion
@@ -16,8 +16,8 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "dev.transferproject.transfer_app"
+        // Keep the package ID stable after the beta release.
+        applicationId = "com.cloz0.ports"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

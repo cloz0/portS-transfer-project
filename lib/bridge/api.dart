@@ -25,8 +25,7 @@ Future<String> protocolVersion() =>
 
 /// Opens a local TCP endpoint and advertises this device over mDNS.
 ///
-/// The endpoint is intentionally only a discovery placeholder at this stage;
-/// the authenticated transfer listener will replace it in a later step.
+/// Starts the native local discovery and transfer service.
 Future<int> startLocalService({
   required String instanceName,
   required String deviceId,

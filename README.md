@@ -1,5 +1,7 @@
 # portS
 
+> Beta: `1.0.0-beta.1` (`beta-v-1.0.0`)
+
 portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantısı kurmak için geliştirilen Flutter ve Rust tabanlı bir uygulamadır.
 
 ## Mevcut özellikler
@@ -13,14 +15,14 @@ portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantı
 - Eşleşmiş cihaz üzerinden dosya seçip gönderme
 - Gelen dosya teklifini kabul etme veya reddetme
 - Eşleşmiş cihazlardan gelen dosyaları ilk seçimden sonra yeniden onay istemeden seçilen klasöre kaydetme
-- Aktarım ilerlemesi ve iptal kontrolü için prototip altyapısı
+- Aktarım ilerlemesi ve iptal kontrolü için beta altyapısı
 - Dosyaları şifreli parçalara bölerek aktarma
 - Gönderilen ve alınan dosyalar için aktarım ilerleme çubuğu
 - Android'de dosya seçici açılırken bağlantıyı koruyan foreground servis
 - Koyu temalı, responsive Flutter arayüzü
 - Yenileme, bağlantı ve eşleştirme durumları için animasyonlar
 
-Dosya aktarımı, ilk eşleşmede kullanıcı onayı ve sonrasında eşleşmiş cihazlardan otomatik kabul ile şifreli parça aktarımını destekler. Eşleşmiş cihazdan ilk dosya geldiğinde kayıt klasörü bir kez seçilir ve sonraki dosyalar aynı klasöre kaydedilir. Aktarım iptali ve iki cihazdaki ilerleme senkronizasyonu prototip aşamasındadır ve bilinen sorunlar içerir. Ayrıntılar için [bug-err.md](./bug-err.md) dosyasına bakın. Kalıcı aktarım geçmişi henüz eklenmemiştir.
+Dosya aktarımı, ilk eşleşmede kullanıcı onayı ve sonrasında eşleşmiş cihazlardan otomatik kabul ile şifreli parça aktarımını destekler. Eşleşmiş cihazdan ilk dosya geldiğinde kayıt klasörü bir kez seçilir ve sonraki dosyalar aynı klasöre kaydedilir. Beta sürümünde büyük dosya aktarımı, iptal ve iki cihazdaki ilerleme senkronizasyonu için bilinen sınırlar vardır. Ayrıntılar için [KNOWN_ISSUES.md](./KNOWN_ISSUES.md) dosyasına bakın. Kalıcı aktarım geçmişi henüz eklenmemiştir.
 
 ## Güvenlik durumu
 
@@ -28,7 +30,7 @@ Eşleştirme sırasında Noise XX kullanılarak şifreli bir oturum kurulmaya ç
 
 Bu sürümde kalıcı rastgele cihaz kimliği bulunur ancak güvenilir cihaz listesi ve kalıcı Noise static key doğrulaması bulunmaz. Dosya aktarımı kabul edilmiş şifreli oturum üzerinden yapılır. Uygulama; dosya adı/path traversal, dosya boyutu, parça sırası, private ağ bağlantısı ve Android klasör izinleri için kontroller içerir. Uygulamayı yalnızca güvendiğiniz yerel ağlarda kullanın.
 
-Ayrıntılar için [security-cartcurt.md](./security-cartcurt.md) dosyasına bakın.
+Ayrıntılar için [SECURITY.md](./SECURITY.md) dosyasına bakın.
 
 ## Gereksinimler
 

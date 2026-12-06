@@ -283,8 +283,7 @@ pub fn protocol_version() -> String {
 
 /// Opens a local TCP endpoint and advertises this device over mDNS.
 ///
-/// The endpoint is intentionally only a discovery placeholder at this stage;
-/// the authenticated transfer listener will replace it in a later step.
+/// Starts the authenticated discovery and transfer listener.
 pub fn start_local_service(
     instance_name: String,
     device_id: String,
