@@ -4,6 +4,12 @@ Bu dosya `portS 1.0.0-beta.1` için bilinen sınırları ve yayın öncesi kontr
 noktalarını içerir. Bunlar beta sürümünün kapsamını tanımlar; temel eşleşme ve
 küçük dosya aktarımı akışının çalışmasına engel değildir.
 
+## Test kapsamı
+
+Android ve Linux gerçek cihazlarda test edilmiştir. Windows ve macOS için
+paketleme yapılabilir ancak gerçek cihaz davranışı bu beta sürümünde henüz
+doğrulanmamıştır.
+
 ## Büyük dosya aktarımı
 
 Bu beta sürümünde büyük dosyalar için aşağıdaki davranışlar henüz kararlı

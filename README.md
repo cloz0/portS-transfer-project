@@ -2,6 +2,10 @@
 
 > Beta: `1.0.0-beta.1` (`beta-v-1.0.0`)
 
+Bu sürüm yalnızca Android ve Linux gerçek cihazlarda test edilmiştir. Windows
+ve macOS paketleri henüz gerçek cihazda doğrulanmamıştır. portS hâlâ beta
+aşamasındadır; özellikle büyük dosya aktarımında bilinen bug ve hatalar vardır.
+
 portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantısı kurmak için geliştirilen Flutter ve Rust tabanlı bir uygulamadır.
 
 ## Mevcut özellikler
