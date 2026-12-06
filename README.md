@@ -1,6 +1,6 @@
 # portS
 
-v4.0.0
+> Beta: `1.0.0-beta.1` (`beta-v-1.0.0`)
 
 portS, aynı yerel ağdaki cihazları bulup güvenli bir eşleştirme bağlantısı kurmak için geliştirilen Flutter ve Rust tabanlı bir uygulamadır.
 
