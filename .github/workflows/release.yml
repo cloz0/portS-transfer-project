@@ -83,6 +83,13 @@ jobs:
           mkdir -p AppDir/usr/share/applications
           mkdir -p AppDir/usr/share/icons/hicolor/512x512/apps
           cp -a build/linux/x64/release/bundle/. AppDir/usr/bin/
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          export LD_LIBRARY_PATH="$HERE/usr/bin/lib:$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          exec "$HERE/usr/bin/ports" "$@"
+          EOF
+          chmod +x AppDir/AppRun
           convert assets/branding/portS-logo.png -resize 512x512! \
             AppDir/usr/share/icons/hicolor/512x512/apps/ports.png
           cat > AppDir/usr/share/applications/ports.desktop <<'EOF'
@@ -90,7 +97,7 @@ jobs:
           Type=Application
           Name=portS
           Comment=Secure local file transfer
-          Exec=ports
+          Exec=AppRun
           Icon=ports
           Terminal=false
           Categories=Network;Utility;
@@ -99,6 +106,7 @@ jobs:
             -O linuxdeploy
           chmod +x linuxdeploy
           ./linuxdeploy --appdir AppDir \
+            --executable AppDir/usr/bin/ports \
             --desktop-file AppDir/usr/share/applications/ports.desktop \
             --icon-file AppDir/usr/share/icons/hicolor/512x512/apps/ports.png
           wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage \
